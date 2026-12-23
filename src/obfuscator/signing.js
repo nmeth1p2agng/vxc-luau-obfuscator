@@ -20,7 +20,9 @@ function getEnvironmentKey(name) {
     throw new Error(`Missing server configuration: ${name}`);
   }
 
-  const pem = Buffer.from(value, "base64").toString("utf8").trim();
+  const pem = Buffer.from(value, "base64")
+    .toString("utf8")
+    .trim();
 
   if (!pem.includes("-----BEGIN")) {
     throw new Error(`Invalid key configuration: ${name}`);
@@ -68,10 +70,6 @@ function validateData(data) {
   }
 }
 
-/**
- * Creates a signed VXC package.
- * Requires VXC_SIGNING_PRIVATE_KEY_B64.
- */
 export function createSignedPackage({ format, data }) {
   if (format !== VXC_PACKAGE_FORMAT) {
     throw new Error("Unsupported package format.");
@@ -111,10 +109,6 @@ export function createSignedPackage({ format, data }) {
   };
 }
 
-/**
- * Verifies a signed VXC package.
- * Requires VXC_SIGNING_PUBLIC_KEY_B64.
- */
 export function verifySignedPackage(pkg) {
   if (!pkg || typeof pkg !== "object" || Array.isArray(pkg)) {
     throw new Error("Invalid package structure.");
@@ -157,7 +151,10 @@ export function verifySignedPackage(pkg) {
     throw new Error("Invalid package signature.");
   }
 
-  const signatureBytes = Buffer.from(signature, "base64url");
+  const signatureBytes = Buffer.from(
+    signature,
+    "base64url"
+  );
 
   if (signatureBytes.length !== 64) {
     throw new Error("Invalid signature length.");
