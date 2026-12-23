@@ -1,14 +1,36 @@
-
 import { Registers } from "./registers.js";
 import { Stack } from "./stack.js";
 import { Dispatcher } from "./dispatcher.js";
 import { validateProgram } from "./validator.js";
 
+const HARD_MAX_STEPS = 100_000;
+const HARD_MAX_STACK = 10_000;
+
+function boundedLimit(value, fallback, maximum) {
+  if (!Number.isSafeInteger(value)) {
+    return fallback;
+  }
+
+  return Math.min(
+    Math.max(value, 1),
+    maximum
+  );
+}
+
 export class VXCRuntime {
   constructor(options = {}) {
     this.options = {
-      maxSteps: options.maxSteps ?? 100000,
-      maxStack: options.maxStack ?? 10000
+      maxSteps: boundedLimit(
+        options.maxSteps,
+        HARD_MAX_STEPS,
+        HARD_MAX_STEPS
+      ),
+
+      maxStack: boundedLimit(
+        options.maxStack,
+        HARD_MAX_STACK,
+        HARD_MAX_STACK
+      )
     };
   }
 
@@ -16,7 +38,10 @@ export class VXCRuntime {
     validateProgram(program);
 
     const registers = new Registers();
-    const stack = new Stack(this.options.maxStack);
+
+    const stack = new Stack(
+      this.options.maxStack
+    );
 
     const dispatcher = new Dispatcher(
       registers,
@@ -29,7 +54,9 @@ export class VXCRuntime {
 
     while (pc < program.instructions.length) {
       if (++steps > this.options.maxSteps) {
-        throw new Error("Execution step limit exceeded");
+        throw new Error(
+          "Execution step limit exceeded."
+        );
       }
 
       const instruction = program.instructions[pc];
@@ -49,8 +76,19 @@ export class VXCRuntime {
         };
       }
 
-      if (!Number.isInteger(result)) {
-        throw new Error("Invalid execution pointer");
+      if (!Number.isSafeInteger(result)) {
+        throw new Error(
+          "Invalid execution pointer."
+        );
+      }
+
+      if (
+        result < 0 ||
+        result > program.instructions.length
+      ) {
+        throw new Error(
+          "Execution pointer out of range."
+        );
       }
 
       pc = result;
