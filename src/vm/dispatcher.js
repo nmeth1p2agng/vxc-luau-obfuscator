@@ -100,9 +100,23 @@ export class Dispatcher {
         return pc + 1;
       }
 
-      case OPCODES.LOAD_VAR:
-        this.stack.push(this.registers.get(args[0]));
-        return pc + 1;
+      case OPCODES.LOAD_VAR: {
+  const name = args[0];
+
+  if (this.registers.has(name)) {
+    this.stack.push(this.registers.get(name));
+  } else if (
+    Object.prototype.hasOwnProperty.call(this.builtins, name)
+  ) {
+    this.stack.push(this.builtins[name]);
+  } else {
+    throw new ReferenceError(
+      `Undefined variable: ${name}`
+    );
+  }
+
+  return pc + 1;
+      }
 
       case OPCODES.STORE_VAR:
         this.registers.set(args[0], this.stack.pop());
@@ -150,7 +164,12 @@ export class Dispatcher {
 
       case OPCODES.JUMP_IF_FALSE: {
         const condition = this.stack.pop();
-        return condition ? pc + 1 : args[0];
+        const isTruthy =
+  condition !== false &&
+  condition !== null &&
+  condition !== undefined;
+
+return isTruthy ? pc + 1 : args[0];
       }
 
       case OPCODES.RETURN: {
