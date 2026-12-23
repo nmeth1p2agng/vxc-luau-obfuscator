@@ -1,10 +1,12 @@
+
 import { tokenize } from "../src/lexer.js";
 import { parse } from "../src/parser.js";
-import { transform } from "../src/transformer.js";
+import { compile } from "../src/compiler.js";
 
 export default function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(405).json({
+      success: false,
       error: "Method not allowed"
     });
   }
@@ -12,26 +14,34 @@ export default function handler(req, res) {
   try {
     const { code } = req.body ?? {};
 
-    if (typeof code !== "string" || !code.trim()) {
+    if (
+      typeof code !== "string" ||
+      !code.trim()
+    ) {
       return res.status(400).json({
-        error: "Invalid Luau source"
+        success: false,
+        error: "Empty source code"
       });
     }
 
     if (code.length > 100000) {
       return res.status(413).json({
-        error: "Source code too large"
+        success: false,
+        error: "Maximum source size exceeded"
       });
     }
 
     const tokens = tokenize(code);
     const ast = parse(tokens);
-    const output = transform(ast);
+    const output = compile(ast);
 
     return res.status(200).json({
       success: true,
       engine: "VXC",
-      version: "1.0.0",
+      stage: 2,
+      format: output.format,
+      tokenCount: tokens.length - 1,
+      instructionCount: output.instructions.length,
       output
     });
 
