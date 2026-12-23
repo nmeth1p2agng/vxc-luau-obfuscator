@@ -32,11 +32,13 @@ export default function handler(req, res) {
       success: true,
       ...result
     });
-
   } catch (error) {
-    return res.status(400).json({
+    console.error("[VXC OBFUSCATE]", error);
+
+    return res.status(500).json({
       success: false,
-      error: error.message
+      error: "Obfuscation failed",
+      detail: error.message
     });
   }
 }
