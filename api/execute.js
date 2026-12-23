@@ -1,4 +1,3 @@
-
 import { VXCRuntime } from "../src/vm/runtime.js";
 import { decodeProgram } from "../src/obfuscator/decoder.js";
 
@@ -11,7 +10,9 @@ export default function handler(req, res) {
   }
 
   try {
-    const { package: encoded } = req.body ?? {};
+    const {
+      package: encoded
+    } = req.body ?? {};
 
     if (!encoded) {
       return res.status(400).json({
@@ -20,19 +21,20 @@ export default function handler(req, res) {
       });
     }
 
-    // Package format, version, and checksum are verified inside decodeProgram.
+    // Validasi versi paket, checksum, opcode, dan IR
+    // dilakukan selama proses decoding.
     const program = decodeProgram(encoded);
 
     const runtime = new VXCRuntime({
-      maxSteps: 100000,
-      maxStack: 10000
+      maxSteps: 100_000,
+      maxStack: 10_000
     });
 
     const result = runtime.run(program);
 
     return res.status(200).json({
       engine: "VXC",
-      version: "5.0.0",
+      version: "6.0.0",
       ...result
     });
   } catch (error) {
@@ -40,7 +42,7 @@ export default function handler(req, res) {
 
     return res.status(400).json({
       engine: "VXC",
-      version: "5.0.0",
+      version: "6.0.0",
       success: false,
       error: error.message
     });
