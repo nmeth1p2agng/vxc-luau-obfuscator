@@ -1,6 +1,5 @@
-
 import { inflateRawSync } from "node:zlib";
-import { verifySignedPackage } from "./signing.js";
+import { verifyPackage } from "./signing.js";
 
 const REVERSE_OPCODE_MAP = Object.freeze({
   37: 1,
@@ -51,8 +50,8 @@ function restoreInstructions(instructions) {
 }
 
 export function decodeProgram(encoded) {
-  // Verify package authenticity before decompression.
-  verifySignedPackage(encoded);
+  // Check format, version, and checksum before decompression.
+  verifyPackage(encoded);
 
   const compressed = Buffer.from(
     encoded.data,
