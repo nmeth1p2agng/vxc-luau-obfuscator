@@ -3,8 +3,13 @@ import {
   timingSafeEqual
 } from "node:crypto";
 
-export const VXC_PACKAGE_VERSION = "5.0.0";
+export const VXC_PACKAGE_VERSION = "6.0.0";
 export const VXC_PACKAGE_FORMAT = "VXC-PACK-1";
+
+const SUPPORTED_PACKAGE_VERSIONS = new Set([
+  "5.0.0",
+  VXC_PACKAGE_VERSION
+]);
 
 const MAX_DATA_LENGTH = 1_500_000;
 
@@ -59,7 +64,7 @@ export function verifyPackage(pkg) {
     throw new Error("Unsupported package format.");
   }
 
-  if (version !== VXC_PACKAGE_VERSION) {
+  if (!SUPPORTED_PACKAGE_VERSIONS.has(version)) {
     throw new Error("Unsupported package version.");
   }
 
@@ -72,10 +77,12 @@ export function verifyPackage(pkg) {
     throw new Error("Invalid package checksum.");
   }
 
-  const actual = calculateChecksum(data);
-
   const expectedBytes = Buffer.from(checksum, "hex");
-  const actualBytes = Buffer.from(actual, "hex");
+
+  const actualBytes = Buffer.from(
+    calculateChecksum(data),
+    "hex"
+  );
 
   if (
     expectedBytes.length !== actualBytes.length ||
