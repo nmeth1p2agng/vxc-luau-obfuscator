@@ -1,6 +1,6 @@
 
 import { deflateRawSync } from "node:zlib";
-import { signPackage } from "./signing.js";
+import { createSignedPackage } from "./signing.js";
 
 const OPCODE_MAP = Object.freeze({
   1: 37,
@@ -61,5 +61,8 @@ export function encodeProgram(program) {
 
   const data = compressed.toString("base64url");
 
-  return signPackage(data);
+  return createSignedPackage({
+    format: "VXC-PACK-1",
+    data
+  });
 }
