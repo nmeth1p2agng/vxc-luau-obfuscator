@@ -1,6 +1,6 @@
 
 import { inflateRawSync } from "node:zlib";
-import { verifyPackage } from "./signing.js";
+import { verifySignedPackage } from "./signing.js";
 
 const REVERSE_OPCODE_MAP = Object.freeze({
   37: 1,
@@ -34,7 +34,9 @@ function restoreInstructions(instructions) {
     const originalOpcode = REVERSE_OPCODE_MAP[instruction.op];
 
     if (originalOpcode === undefined) {
-      throw new Error(`Unknown encoded opcode: ${instruction.op}`);
+      throw new Error(
+        `Unknown encoded opcode: ${instruction.op}`
+      );
     }
 
     if (!Array.isArray(instruction.args)) {
@@ -49,16 +51,21 @@ function restoreInstructions(instructions) {
 }
 
 export function decodeProgram(encoded) {
-  // Verify the signature before decompression.
-  verifyPackage(encoded);
+  // Verify package authenticity before decompression.
+  verifySignedPackage(encoded);
 
-  const compressed = Buffer.from(encoded.data, "base64url");
+  const compressed = Buffer.from(
+    encoded.data,
+    "base64url"
+  );
 
   const raw = inflateRawSync(compressed, {
     maxOutputLength: MAX_OUTPUT_SIZE
   });
 
-  const payload = JSON.parse(raw.toString("utf8"));
+  const payload = JSON.parse(
+    raw.toString("utf8")
+  );
 
   if (!payload || payload.version !== "VXC-4") {
     throw new Error("Invalid VXC payload version.");
