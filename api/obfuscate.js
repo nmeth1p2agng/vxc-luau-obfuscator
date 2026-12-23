@@ -1,7 +1,5 @@
 
-import { tokenize } from "../src/lexer.js";
-import { parse } from "../src/parser.js";
-import { compile } from "../src/compiler.js";
+import { obfuscate } from "../src/obfuscator/pipeline.js";
 
 export default function handler(req, res) {
   if (req.method !== "POST") {
@@ -14,35 +12,25 @@ export default function handler(req, res) {
   try {
     const { code } = req.body ?? {};
 
-    if (
-      typeof code !== "string" ||
-      !code.trim()
-    ) {
+    if (typeof code !== "string" || !code.trim()) {
       return res.status(400).json({
         success: false,
         error: "Empty source code"
       });
     }
 
-    if (code.length > 100000) {
+    if (Buffer.byteLength(code, "utf8") > 100000) {
       return res.status(413).json({
         success: false,
-        error: "Maximum source size exceeded"
+        error: "Source code too large"
       });
     }
 
-    const tokens = tokenize(code);
-    const ast = parse(tokens);
-    const output = compile(ast);
+    const result = obfuscate(code);
 
     return res.status(200).json({
       success: true,
-      engine: "VXC",
-      stage: 2,
-      format: output.format,
-      tokenCount: tokens.length - 1,
-      instructionCount: output.instructions.length,
-      output
+      ...result
     });
 
   } catch (error) {
