@@ -1,67 +1,144 @@
+import { randomInt } from "node:crypto";
 import { deflateRawSync } from "node:zlib";
+
+import { OPCODES } from "../instructions.js";
+import { validateProgram } from "../vm/validator.js";
 import { createPackage } from "./signing.js";
 
-const OPCODE_MAP = Object.freeze({
-  1: 37,
-  2: 12,
-  3: 91,
-  4: 23,
-  5: 64,
-  6: 18,
-  7: 82,
-  8: 45,
-  9: 56,
-  10: 31,
-  11: 73,
-  12: 29,
-  13: 84,
-  14: 67
-});
+const PACKAGE_FORMAT = "VXC-PACK-1";
 
-function mapInstructions(instructions) {
-  if (!Array.isArray(instructions)) {
-    throw new Error("Invalid instructions.");
+function createRandomOpcodeMap() {
+  const available = Array.from(
+    { length: 224 },
+    (_, index) => index + 32
+  );
+
+  const opcodeMap = {};
+  const opcodeForOriginal = new Map();
+
+  const originalOpcodes = Object.values(OPCODES);
+
+  for (const originalOpcode of originalOpcodes) {
+    const selectedIndex = randomInt(available.length);
+
+    const encodedOpcode = available.splice(
+      selectedIndex,
+      1
+    )[0];
+
+    opcodeMap[String(encodedOpcode)] = originalOpcode;
+
+    opcodeForOriginal.set(
+      originalOpcode,
+      encodedOpcode
+    );
   }
 
-  return instructions.map((instruction) => {
-    const mappedOpcode = OPCODE_MAP[instruction.op];
+  return {
+    opcodeMap,
+    opcodeForOriginal
+  };
+}
 
-    if (mappedOpcode === undefined) {
-      throw new Error(`Unknown opcode: ${instruction.op}`);
+function shuffleConstants(constants) {
+  const order = Array.from(
+    { length: constants.length },
+    (_, index) => index
+  );
+
+  for (let index = order.length - 1; index > 0; index--) {
+    const swapIndex = randomInt(index + 1);
+
+    [
+      order[index],
+      order[swapIndex]
+    ] = [
+      order[swapIndex],
+      order[index]
+    ];
+  }
+
+  const shuffledConstants = order.map(
+    originalIndex => constants[originalIndex]
+  );
+
+  const oldToNewIndex = new Array(constants.length);
+
+  order.forEach((originalIndex, newIndex) => {
+    oldToNewIndex[originalIndex] = newIndex;
+  });
+
+  return {
+    shuffledConstants,
+    oldToNewIndex
+  };
+}
+
+function encodeInstructions(
+  instructions,
+  opcodeForOriginal,
+  oldToNewIndex
+) {
+  return instructions.map((instruction, index) => {
+    const encodedOpcode = opcodeForOriginal.get(
+      instruction.op
+    );
+
+    if (encodedOpcode === undefined) {
+      throw new Error(
+        `Unknown opcode at instruction ${index}.`
+      );
+    }
+
+    const args = instruction.args.slice();
+
+    if (instruction.op === OPCODES.LOAD_CONST) {
+      args[0] = oldToNewIndex[args[0]];
     }
 
     return {
-      op: mappedOpcode,
-      args: instruction.args ?? []
+      op: encodedOpcode,
+      args
     };
   });
 }
 
 export function encodeProgram(program) {
-  if (!program || program.format !== "VXC-IR-1") {
-    throw new Error("Invalid VXC IR program.");
-  }
+  validateProgram(program);
 
-  if (!Array.isArray(program.constants)) {
-    throw new Error("Invalid constants.");
-  }
+  const {
+    opcodeMap,
+    opcodeForOriginal
+  } = createRandomOpcodeMap();
+
+  const {
+    shuffledConstants,
+    oldToNewIndex
+  } = shuffleConstants(program.constants);
 
   const payload = {
-    version: "VXC-4",
-    constants: program.constants,
-    instructions: mapInstructions(program.instructions)
+    version: "VXC-6",
+
+    opcodeMap,
+
+    constants: shuffledConstants,
+
+    instructions: encodeInstructions(
+      program.instructions,
+      opcodeForOriginal,
+      oldToNewIndex
+    )
   };
 
-  const json = JSON.stringify(payload);
-
   const compressed = deflateRawSync(
-    Buffer.from(json, "utf8")
+    Buffer.from(
+      JSON.stringify(payload),
+      "utf8"
+    )
   );
 
-  const data = compressed.toString("base64url");
-
   return createPackage({
-    format: "VXC-PACK-1",
-    data
+    format: PACKAGE_FORMAT,
+    data: compressed.toString("base64url")
   });
 }
