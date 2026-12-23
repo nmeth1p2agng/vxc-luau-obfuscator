@@ -13,6 +13,14 @@ export default function handler(req, res) {
   try {
     const { package: encoded } = req.body ?? {};
 
+    if (!encoded) {
+      return res.status(400).json({
+        success: false,
+        error: "Missing package"
+      });
+    }
+
+    // Signature verification happens inside decodeProgram.
     const program = decodeProgram(encoded);
 
     const runtime = new VXCRuntime({
@@ -24,12 +32,15 @@ export default function handler(req, res) {
 
     return res.status(200).json({
       engine: "VXC",
-      version: "4.0.0",
+      version: "5.0.0",
       ...result
     });
-
   } catch (error) {
+    console.error("[VXC EXECUTE]", error);
+
     return res.status(400).json({
+      engine: "VXC",
+      version: "5.0.0",
       success: false,
       error: error.message
     });
