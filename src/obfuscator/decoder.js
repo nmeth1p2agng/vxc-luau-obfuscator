@@ -1,7 +1,8 @@
-import crypto from "node:crypto";
-import zlib from "node:zlib";
 
-const REVERSE_MAP = Object.freeze({
+import { inflateRawSync } from "node:zlib";
+import { verifyPackage } from "./signing.js";
+
+const REVERSE_OPCODE_MAP = Object.freeze({
   37: 1,
   12: 2,
   91: 3,
@@ -18,70 +19,58 @@ const REVERSE_MAP = Object.freeze({
   67: 14
 });
 
-export function decodeProgram(encoded) {
-  if (
-    !encoded ||
-    encoded.format !== "VXC-PACK-1" ||
-    typeof encoded.data !== "string" ||
-    typeof encoded.checksum !== "string"
-  ) {
-    throw new Error("Invalid VXC package");
+const MAX_OUTPUT_SIZE = 5_000_000;
+
+function restoreInstructions(instructions) {
+  if (!Array.isArray(instructions)) {
+    throw new Error("Invalid instruction array.");
   }
 
-  if (encoded.data.length > 2_000_000) {
-    throw new Error("Package too large");
-  }
+  return instructions.map((instruction) => {
+    if (!instruction || typeof instruction !== "object") {
+      throw new Error("Invalid instruction.");
+    }
 
-  const compressed = Buffer.from(
-    encoded.data,
-    "base64url"
-  );
+    const originalOpcode = REVERSE_OPCODE_MAP[instruction.op];
 
-  if (compressed.toString("base64url") !== encoded.data) {
-    throw new Error("Invalid package encoding");
-  }
+    if (originalOpcode === undefined) {
+      throw new Error(`Unknown encoded opcode: ${instruction.op}`);
+    }
 
-  const checksum = crypto
-    .createHash("sha256")
-    .update(compressed)
-    .digest("hex");
-
-  if (
-    !/^[a-f0-9]{64}$/i.test(encoded.checksum) ||
-    checksum !== encoded.checksum
-  ) {
-    throw new Error("Package integrity check failed");
-  }
-
-  const json = zlib.inflateRawSync(compressed, {
-    maxOutputLength: 5_000_000
-  }).toString("utf8");
-
-  const payload = JSON.parse(json);
-
-  if (
-    payload.version !== "VXC-4" ||
-    !Array.isArray(payload.constants) ||
-    !Array.isArray(payload.instructions)
-  ) {
-    throw new Error("Invalid VXC payload");
-  }
-
-  const instructions = payload.instructions.map(item => {
-    const op = REVERSE_MAP[item.op];
-
-    if (
-      op === undefined ||
-      !Array.isArray(item.args)
-    ) {
-      throw new Error("Invalid encoded instruction");
+    if (!Array.isArray(instruction.args)) {
+      throw new Error("Invalid instruction arguments.");
     }
 
     return {
-      op,
-      args: item.args
+      op: originalOpcode,
+      args: instruction.args
     };
   });
+}
+
+export function decodeProgram(encoded) {
+  // Verify the signature before decompression.
+  verifyPackage(encoded);
+
+  const compressed = Buffer.from(encoded.data, "base64url");
+
+  const raw = inflateRawSync(compressed, {
+    maxOutputLength: MAX_OUTPUT_SIZE
+  });
+
+  const payload = JSON.parse(raw.toString("utf8"));
+
+  if (!payload || payload.version !== "VXC-4") {
+    throw new Error("Invalid VXC payload version.");
+  }
+
+  if (!Array.isArray(payload.constants)) {
+    throw new Error("Invalid VXC constants.");
+  }
+
+  const instructions = restoreInstructions(
+    payload.instructions
+  );
 
   return {
     format: "VXC-IR-1",
