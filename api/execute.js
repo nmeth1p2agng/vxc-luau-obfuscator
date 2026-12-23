@@ -1,5 +1,6 @@
 
 import { VXCRuntime } from "../src/vm/runtime.js";
+import { decodeProgram } from "../src/obfuscator/decoder.js";
 
 export default function handler(req, res) {
   if (req.method !== "POST") {
@@ -10,7 +11,9 @@ export default function handler(req, res) {
   }
 
   try {
-    const { program } = req.body ?? {};
+    const { package: encoded } = req.body ?? {};
+
+    const program = decodeProgram(encoded);
 
     const runtime = new VXCRuntime({
       maxSteps: 100000,
@@ -21,7 +24,7 @@ export default function handler(req, res) {
 
     return res.status(200).json({
       engine: "VXC",
-      version: "3.0.0",
+      version: "4.0.0",
       ...result
     });
 
