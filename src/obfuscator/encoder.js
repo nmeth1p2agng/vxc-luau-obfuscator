@@ -1,6 +1,6 @@
 
-import crypto from "node:crypto";
-import zlib from "node:zlib";
+import { deflateRawSync } from "node:zlib";
+import { signPackage } from "./signing.js";
 
 const OPCODE_MAP = Object.freeze({
   1: 37,
@@ -19,52 +19,47 @@ const OPCODE_MAP = Object.freeze({
   14: 67
 });
 
-function encodeInstructions(instructions) {
-  return instructions.map(instruction => {
-    const encodedOpcode = OPCODE_MAP[instruction.op];
+function mapInstructions(instructions) {
+  if (!Array.isArray(instructions)) {
+    throw new Error("Invalid instructions.");
+  }
 
-    if (encodedOpcode === undefined) {
-      throw new Error("Unsupported VXC opcode");
+  return instructions.map((instruction) => {
+    const mappedOpcode = OPCODE_MAP[instruction.op];
+
+    if (mappedOpcode === undefined) {
+      throw new Error(`Unknown opcode: ${instruction.op}`);
     }
 
     return {
-      op: encodedOpcode,
-      args: instruction.args
+      op: mappedOpcode,
+      args: instruction.args ?? []
     };
   });
 }
 
 export function encodeProgram(program) {
-  if (
-    !program ||
-    program.format !== "VXC-IR-1" ||
-    !Array.isArray(program.instructions)
-  ) {
-    throw new Error("Invalid IR program");
+  if (!program || program.format !== "VXC-IR-1") {
+    throw new Error("Invalid VXC IR program.");
+  }
+
+  if (!Array.isArray(program.constants)) {
+    throw new Error("Invalid constants.");
   }
 
   const payload = {
     version: "VXC-4",
     constants: program.constants,
-    instructions: encodeInstructions(
-      program.instructions
-    )
+    instructions: mapInstructions(program.instructions)
   };
 
   const json = JSON.stringify(payload);
 
-  const compressed = zlib.deflateRawSync(
+  const compressed = deflateRawSync(
     Buffer.from(json, "utf8")
   );
 
-  const checksum = crypto
-    .createHash("sha256")
-    .update(compressed)
-    .digest("hex");
+  const data = compressed.toString("base64url");
 
-  return {
-    format: "VXC-PACK-1",
-    checksum,
-    data: compressed.toString("base64url")
-  };
+  return signPackage(data);
 }
