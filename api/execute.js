@@ -20,7 +20,7 @@ export default function handler(req, res) {
       });
     }
 
-    // Signature verification happens inside decodeProgram.
+    // Package format, version, and checksum are verified inside decodeProgram.
     const program = decodeProgram(encoded);
 
     const runtime = new VXCRuntime({
