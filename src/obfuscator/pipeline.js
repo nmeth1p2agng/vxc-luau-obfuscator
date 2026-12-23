@@ -17,7 +17,7 @@ export function obfuscate(source) {
 
   return {
     engine: "VXC",
-    version: "4.0.0",
+    version: "5.0.0",
     format: encoded.format,
     tokenCount: tokens.length - 1,
     instructionCount: ir.instructions.length,
