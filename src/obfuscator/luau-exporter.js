@@ -1,7 +1,7 @@
 import { createHash, randomInt } from "node:crypto";
 
 /**
- * VXC-WORD-INSN-8
+ * VXC-WORD-INSN-9
  * Drop-in replacement for src/obfuscator/luau-exporter.js
  *
  * Every significant Luau word becomes its own instruction.
@@ -967,6 +967,31 @@ function packWord(pop, arg, index, salt) {
   return pop * 8589934592 + arg * 32768 + mac;
 }
 
+// Independent secondary integrity lanes. These are tamper-evident checks,
+// not signatures: all client-side verification material is necessarily visible.
+function wordSeal(pop, arg, index, salt) {
+  let x = (salt + index * 65599 + pop * 257 + arg * 17) % 4294967296;
+  x = (x * 33 + 17) % 4294967296;
+  x = (x * 33 + index + 29) % 4294967296;
+  return x;
+}
+
+function cellSeal(bytes, index, salt) {
+  let x = (salt + index * 97 + 0x51ed) % 4294967296;
+  for (let j = 0; j < bytes.length; j++) {
+    x = (x * 33 + bytes[j] + (j + 1) * 17) % 4294967296;
+  }
+  return x;
+}
+
+function mapSeal(map) {
+  let x = 0;
+  for (const key of Object.keys(map).map(Number).sort((a, b) => a - b)) {
+    x = (x + (key * 31 + map[key] * 17)) % 4294967296;
+  }
+  return x;
+}
+
 function seal(text, index, salt) {
   const bytes = Buffer.from(text, "utf8");
   let key = u32(salt * index + 2654435769);
@@ -1050,8 +1075,16 @@ function buildProgram(tokens, seed) {
   }
 
   const header = macOf(0, packed.length, 0, salt);
+  const wordChecks = words.map((word, index) =>
+    wordSeal(word.semantic === undefined ? 0 : popBySemantic.get(word.semantic), word.arg, index, salt)
+  );
+  const cellChecks = cells.map((cell, index) => cellSeal(cell, index + 1, salt));
+  const opcodeCheck = mapSeal(map);
 
-  return { salt, header, cells, words: packed, map };
+  return {
+    salt, header, cells, words: packed, map,
+    wordChecks, cellChecks, opcodeCheck
+  };
 }
 
 function luaRows(values, width) {
@@ -1081,8 +1114,10 @@ function emitLuau(program, factory) {
   const map = Object.keys(program.map)
     .map((pop) => `[${pop}]=${program.map[pop]}`)
     .join(",");
+  const wordChecks = luaRows(program.wordChecks, 8);
+  const cellChecks = luaRows(program.cellChecks, 8);
 
-  const template = `-- VXC-WORD-INSN-8 | VXC-GUARD-1
+  const template = `-- VXC-WORD-INSN-9 | VXC-GUARD-2
 local E
 do
 local list={}
@@ -1126,6 +1161,9 @@ local W={
 @@WORDS@@
 }
 local M={@@MAP@@}
+local R={@@WORDCHECKS@@}
+local D={@@CELLCHECKS@@}
+local MH=@@MAPCHECK@@
 local NONE=@@ARGNONE@@
 local cache={}
 local pc=1
@@ -1161,15 +1199,25 @@ local s=table.concat(out)
 cache[i]=s
 return s
 end
--- VXC GUARD PROTECTION 1
--- Full package validation runs before the VM parses or executes any instruction.
+-- VXC MULTI-LAYER INTEGRITY RUNTIME 9
+-- Independent instruction, payload, and opcode-map validation lanes.
 local function check()
 local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
-if type(C)~="table" or type(W)~="table" or type(M)~="table" then B("guard:tables") end
+if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" then B("guard:tables") end
+if #R~=n or #D~=#C then B("guard:manifest-size") end
+-- Validate the opcode map independently of instruction decoding.
+local mapCount,mapSeen,mapSum=0,{},0
+for k,v in pairs(M) do
+if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 or v<1 or v>63 or mapSeen[v] then B("guard:map-entry") end
+mapSeen[v]=true
+mapCount=mapCount+1
+mapSum=(mapSum+k*31+v*17)%4294967296
+end
+if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
 -- Validate every instruction word, not only the next word being executed.
 for i=1,n do
 local w=W[i]
@@ -1183,15 +1231,22 @@ if a~=NONE and (a<1 or a>#C or a%1~=0) then B("guard:operand") end
 local expected=(Z+(i-1)*131+pop*17+a*3)%32768
 expected=(expected*33+7)%32768
 if mac~=expected then B("guard:word-integrity") end
+local secondary=(Z+(i-1)*65599+pop*257+a*17)%4294967296
+secondary=(secondary*33+17)%4294967296
+secondary=(secondary*33+(i-1)+29)%4294967296
+if R[i]~=secondary then B("guard:word-seal") end
 end
 -- Validate every sealed payload cell, including cells not yet referenced.
 for i=1,#C do
 local raw=C[i]
 if type(raw)~="table" or #raw==0 then B("guard:cell-shape") end
+local digest=(Z+i*97+0x51ed)%4294967296
 for j=1,#raw do
 local b=raw[j]
 if type(b)~="number" or b<0 or b>255 or b%1~=0 then B("guard:cell-byte") end
+digest=(digest*33+b+j*17)%4294967296
 end
+if D[i]~=digest then B("guard:cell-seal") end
 local decoded=G(i)
 if type(decoded)~="string" then B("guard:cell-decode") end
 end
@@ -2046,6 +2101,9 @@ end
     CELLS: cells,
     WORDS: words,
     MAP: map,
+    WORDCHECKS: wordChecks,
+    CELLCHECKS: cellChecks,
+    MAPCHECK: program.opcodeCheck,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
     ...ID
@@ -2099,9 +2157,18 @@ export function protectWords(source, options = {}) {
 
   return {
     format: "VXC-WORD-INSN-1",
-    version: "8.0.0",
+    version: "9.0.0",
     extension: ".luau",
-    protection: "VXC-WORD-INSN-8",
+    protection: "VXC-WORD-INSN-9-MULTI-LAYER",
+    guardLayers: [
+      "instruction-mac",
+      "instruction-secondary-seal",
+      "payload-cell-seal",
+      "opcode-map-integrity",
+      "manifest-cardinality",
+      "dense-array-validation",
+      "pre-parse-validation"
+    ],
     transforms: {
       commentStripping: true,
       whitespaceCompaction: true,
@@ -2113,6 +2180,10 @@ export function protectWords(source, options = {}) {
       keywordPlaintext: false,
       literalSealing: true,
       instructionMac: true,
+      secondaryInstructionSeal: true,
+      payloadCellSeal: true,
+      opcodeMapIntegrity: true,
+      manifestValidation: true,
       loadstring: false
     },
     tokenCount: significant.length,
