@@ -1129,7 +1129,7 @@ function fill(template, dict) {
   return out;
 }
 
-function emitLuau(program, factory) {
+function emitLuau(program, factory, onlineAuth) {
   const cells = program.cells.map((cell) => `{${cell.join(",")}}`).join(",\n");
   const words = luaRows(program.words, 8);
   const map = Object.keys(program.map)
@@ -1138,7 +1138,45 @@ function emitLuau(program, factory) {
   const wordChecks = luaRows(program.wordChecks, 8);
   const cellChecks = luaRows(program.cellChecks, 8);
 
-  const template = `-- VXC-WORD-INSN-9 | VXC-GUARD-2
+  const template = `-- VXC-V10-DUAL-LAYER-ONLINE | VXC-WORD-INSN-10
+local VXC_AUTH_URL=@@AUTHURL@@
+local VXC_AUTH_TICKET=@@AUTHTICKET@@
+local function vxc_online_authorize()
+  if type(VXC_AUTH_URL)~="string" or VXC_AUTH_URL=="" or type(VXC_AUTH_TICKET)~="string" or VXC_AUTH_TICKET=="" then error("VXC: online authorization configuration missing",0) end
+  local ok,result=pcall(function()
+    local gameObject=game
+    if gameObject==nil then error("game unavailable") end
+    local http=gameObject:GetService("HttpService")
+    local requestBody=http:JSONEncode({ticket=VXC_AUTH_TICKET})
+    local response
+    local transport=nil
+    if type(E)=="table" then transport=E.request or E.http_request end
+    if type(transport)=="function" then
+      response=transport({
+        Url=VXC_AUTH_URL,
+        Method="POST",
+        Headers={ ["Content-Type"]="application/json" },
+        Body=requestBody
+      })
+      if type(response)~="table" or type(response.Body)~="string" then error("authorization request rejected") end
+      if response.StatusCode~=nil and response.StatusCode~=200 then error("authorization HTTP status rejected") end
+      if response.Success==false then error("authorization request rejected") end
+    else
+      response=http:RequestAsync({
+        Url=VXC_AUTH_URL,
+        Method="POST",
+        Headers={ ["Content-Type"]="application/json" },
+        Body=requestBody
+      })
+      if type(response)~="table" or response.Success~=true or type(response.Body)~="string" then error("authorization request rejected") end
+    end
+    local decoded=http:JSONDecode(response.Body)
+    if type(decoded)~="table" or decoded.valid~=true then error("authorization ticket invalid or expired") end
+    return true
+  end)
+  if not ok or result~=true then error("VXC online authorization failed: "..tostring(result),0) end
+  return true
+end
 local E
 do
 local list={}
@@ -1222,7 +1260,7 @@ local s=table.concat(out)
 cache[i]=s
 return s
 end
--- VXC MULTI-LAYER INTEGRITY RUNTIME 9
+-- VXC MULTI-LAYER INTEGRITY RUNTIME 10
 -- Independent instruction, payload, and opcode-map validation lanes.
 local function check()
 local n=#W
@@ -2113,6 +2151,7 @@ end
 return nil
 end
 local function vx_run(...)
+vxc_online_authorize()
 check()
 pc=1
 K=(Z*7+0x2f1b)%4294967296
@@ -2147,6 +2186,8 @@ end
     CHAINCHECK: program.chainCheck,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
+    AUTHURL: luaQuote(onlineAuth?.url || ""),
+    AUTHTICKET: luaQuote(onlineAuth?.ticket || ""),
     ...ID
   });
 
@@ -2158,6 +2199,32 @@ end
 
 function hashText(value) {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function validateOnlineAuth(value) {
+  if (value === undefined || value === null) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new TypeError("Invalid online authorization configuration.");
+  }
+  if (typeof value.url !== "string" || typeof value.ticket !== "string") {
+    throw new TypeError("Online authorization requires a URL and signed ticket.");
+  }
+  let url;
+  try { url = new URL(value.url); } catch { throw new TypeError("Invalid authorization URL."); }
+  if (url.protocol !== "https:" && url.hostname !== "localhost") {
+    throw new TypeError("Authorization URL must use HTTPS.");
+  }
+  if (value.ticket.length > 4096 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value.ticket)) {
+    throw new TypeError("Invalid signed authorization ticket.");
+  }
+  return { url: url.toString(), ticket: value.ticket };
+}
+
+function luaQuote(value) {
+  if (typeof value !== "string" || value.length > 4096) {
+    throw new TypeError("Invalid online authorization value.");
+  }
+  return "\"" + value.replace(/\\/g, "\\\\").replace(/\"/g, "\\\"").replace(/\r/g, "\\r").replace(/\n/g, "\\n") + "\"";
 }
 
 export function protectWords(source, options = {}) {
@@ -2177,6 +2244,8 @@ export function protectWords(source, options = {}) {
     throw new TypeError("Invalid options object.");
   }
 
+  const onlineAuth = validateOnlineAuth(options.onlineAuth);
+
   const tokens = tokenize(source);
   const significant = tokens.filter((token) => token.type !== "eof");
   if (significant.length > MAX_TOKENS) {
@@ -2190,7 +2259,7 @@ export function protectWords(source, options = {}) {
     : randomInt(1, 2147483646);
 
   const program = buildProgram(tokens, seed || 1);
-  const luau = emitLuau(program, options.factory === true);
+  const luau = emitLuau(program, options.factory === true, onlineAuth);
 
   const canonical = significant
     .map((token) => `${token.type}:${token.value}`)
@@ -2198,9 +2267,10 @@ export function protectWords(source, options = {}) {
 
   return {
     format: "VXC-WORD-INSN-1",
-    version: "9.1.0",
+    version: "10.0.0",
     extension: ".luau",
-    protection: "VXC-WORD-INSN-9-MULTI-LAYER+CHAIN",
+    protection: "VXC-V10-DUAL-LAYER-ONLINE+WORD-INSN-CHAIN",
+    authorization: onlineAuth ? { mode: "online-required", endpoint: onlineAuth.url } : { mode: "offline" },
     guardLayers: [
       "instruction-mac",
       "instruction-secondary-seal",
@@ -2209,7 +2279,8 @@ export function protectWords(source, options = {}) {
       "manifest-cardinality",
       "dense-array-validation",
       "pre-parse-validation",
-      "instruction-chain-digest"
+      "instruction-chain-digest",
+      ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : [])
     ],
     transforms: {
       commentStripping: true,
@@ -2227,7 +2298,9 @@ export function protectWords(source, options = {}) {
       opcodeMapIntegrity: true,
       manifestValidation: true,
       instructionChainDigest: true,
-      loadstring: false
+      loadstring: false,
+      onlineAuthorization: Boolean(onlineAuth),
+      serverSignedTicket: Boolean(onlineAuth)
     },
     tokenCount: significant.length,
     instructionCount: program.words.length,
