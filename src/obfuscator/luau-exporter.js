@@ -1,138 +1,2062 @@
+import { createHash, randomInt } from "node:crypto";
 
-import { createHash } from "node:crypto";
-import { tokenize } from "../lexer.js";
+/**
+ * VXC-WORD-INSN-8
+ * Drop-in replacement for src/obfuscator/luau-exporter.js
+ *
+ * Every significant Luau word becomes its own instruction.
+ * Keywords and operators are opcodes (no plaintext).
+ * Identifiers, numbers, and strings are sealed per occurrence.
+ * The emitted program is a VM: it never stores the original
+ * script as one source blob and it never loadstring()s it.
+ */
 
 const MAX_SOURCE_SIZE = 100_000;
 const MAX_TOKENS = 50_000;
+const ARG_NONE = 262143;
+const MAX_DEPTH = 400;
 
-function hashTokens(tokens) {
-  const canonical = tokens
-    .filter(token => token.type !== "eof")
-    .map(token => `${token.type}:${token.value}`)
-    .join("\u001f");
+const KEYWORDS = new Set([
+  "and", "break", "continue", "do", "else",
+  "elseif", "end", "export", "false", "for",
+  "function", "if", "in", "local", "nil",
+  "not", "or", "repeat", "return", "then",
+  "true", "type", "until", "while"
+]);
 
-  return createHash("sha256")
-    .update(canonical, "utf8")
-    .digest("hex");
-}
+const MULTI_OPS = [
+  "...", "//", "==", "~=", "<=", ">=",
+  "::", "..", "+=", "-=", "*=", "/=",
+  "%=", "^=", "->"
+];
 
-function sameTokenSequence(actual, expected) {
-  const filtered = actual.filter(
-    token => token.type !== "eof"
-  );
+const SINGLE_OPS = "+-*/%^#=<>()[]{}.,;:";
 
-  return (
-    filtered.length === expected.length &&
-    filtered.every((token, index) =>
-      token.type === expected[index].type &&
-      token.value === expected[index].value
-    )
-  );
-}
+const ID = Object.freeze({
+  IDENT: 1,
+  NUMBER: 2,
+  STRING: 3,
+  EOF: 4,
+  AND: 5,
+  BREAK: 6,
+  CONTINUE: 7,
+  DO: 8,
+  ELSE: 9,
+  ELSEIF: 10,
+  END: 11,
+  EXPORT: 12,
+  FALSE: 13,
+  FOR: 14,
+  FUNCTION: 15,
+  IF: 16,
+  IN: 17,
+  LOCAL: 18,
+  NIL: 19,
+  NOT: 20,
+  OR: 21,
+  REPEAT: 22,
+  RETURN: 23,
+  THEN: 24,
+  TRUE: 25,
+  TYPE: 26,
+  UNTIL: 27,
+  WHILE: 28,
+  DOT3: 29,
+  FLOORDIV: 30,
+  EQ: 31,
+  NE: 32,
+  LE: 33,
+  GE: 34,
+  COLON2: 35,
+  CONCAT: 36,
+  ADD_EQ: 37,
+  SUB_EQ: 38,
+  MUL_EQ: 39,
+  DIV_EQ: 40,
+  MOD_EQ: 41,
+  POW_EQ: 42,
+  ARROW: 43,
+  ADD: 44,
+  SUB: 45,
+  MUL: 46,
+  DIV: 47,
+  MOD: 48,
+  POW: 49,
+  LEN: 50,
+  ASSIGN: 51,
+  LT: 52,
+  GT: 53,
+  LPAREN: 54,
+  RPAREN: 55,
+  LBRACK: 56,
+  RBRACK: 57,
+  LBRACE: 58,
+  RBRACE: 59,
+  DOT: 60,
+  COMMA: 61,
+  SEMI: 62,
+  COLON: 63
+});
 
-function needsSeparator(left, right) {
-  if (
-    left.type === "number" &&
-    (right.type === "identifier" ||
-     right.type === "keyword")
-  ) {
-    return true;
-  }
+const KEYWORD_ID = Object.freeze({
+  and: ID.AND,
+  break: ID.BREAK,
+  continue: ID.CONTINUE,
+  do: ID.DO,
+  else: ID.ELSE,
+  elseif: ID.ELSEIF,
+  end: ID.END,
+  export: ID.EXPORT,
+  false: ID.FALSE,
+  for: ID.FOR,
+  function: ID.FUNCTION,
+  if: ID.IF,
+  in: ID.IN,
+  local: ID.LOCAL,
+  nil: ID.NIL,
+  not: ID.NOT,
+  or: ID.OR,
+  repeat: ID.REPEAT,
+  return: ID.RETURN,
+  then: ID.THEN,
+  true: ID.TRUE,
+  type: ID.TYPE,
+  until: ID.UNTIL,
+  while: ID.WHILE
+});
 
-  try {
-    return !sameTokenSequence(
-      tokenize(left.value + right.value),
-      [
-        { type: left.type, value: left.value },
-        { type: right.type, value: right.value }
-      ]
-    );
-  } catch {
-    return true;
-  }
-}
+const OP_ID = Object.freeze({
+  "...": ID.DOT3,
+  "//": ID.FLOORDIV,
+  "==": ID.EQ,
+  "~=": ID.NE,
+  "<=": ID.LE,
+  ">=": ID.GE,
+  "::": ID.COLON2,
+  "..": ID.CONCAT,
+  "+=": ID.ADD_EQ,
+  "-=": ID.SUB_EQ,
+  "*=": ID.MUL_EQ,
+  "/=": ID.DIV_EQ,
+  "%=": ID.MOD_EQ,
+  "^=": ID.POW_EQ,
+  "->": ID.ARROW,
+  "+": ID.ADD,
+  "-": ID.SUB,
+  "*": ID.MUL,
+  "/": ID.DIV,
+  "%": ID.MOD,
+  "^": ID.POW,
+  "#": ID.LEN,
+  "=": ID.ASSIGN,
+  "<": ID.LT,
+  ">": ID.GT,
+  "(": ID.LPAREN,
+  ")": ID.RPAREN,
+  "[": ID.LBRACK,
+  "]": ID.RBRACK,
+  "{": ID.LBRACE,
+  "}": ID.RBRACE,
+  ".": ID.DOT,
+  ",": ID.COMMA,
+  ";": ID.SEMI,
+  ":": ID.COLON
+});
 
-function compactTokens(tokens) {
-  const significant = tokens.filter(
-    token => token.type !== "eof"
-  );
+const COMPOUND_BASE = Object.freeze({
+  "+=": ID.ADD,
+  "-=": ID.SUB,
+  "*=": ID.MUL,
+  "/=": ID.DIV,
+  "%=": ID.MOD,
+  "^=": ID.POW
+});
 
-  let output = "";
+const PREC = Object.freeze({
+  or: 1,
+  and: 2,
+  "==": 3,
+  "~=": 3,
+  "<": 3,
+  ">": 3,
+  "<=": 3,
+  ">=": 3,
+  "..": 4,
+  "+": 5,
+  "-": 5,
+  "*": 6,
+  "/": 6,
+  "//": 6,
+  "%": 6,
+  "^": 8
+});
 
-  for (let index = 0; index < significant.length; index++) {
-    const current = significant[index];
-    const previous = significant[index - 1];
+const RIGHT_ASSOC = new Set(["..", "^"]);
 
-    if (previous && needsSeparator(previous, current)) {
-      output += " ";
-    }
-
-    output += current.value;
-  }
-
-  return output;
-}
-
-export function exportLuau(source, options = {}) {
+export function tokenize(source) {
   if (typeof source !== "string") {
     throw new TypeError("Source must be a string.");
   }
 
+  const tokens = [];
+  let i = 0;
+  let line = 1;
+  let column = 1;
+
+  function advance(value) {
+    for (const char of value) {
+      if (char === "\n") {
+        line++;
+        column = 1;
+      } else {
+        column++;
+      }
+    }
+    i += value.length;
+  }
+
+  function add(type, value, startLine, startColumn) {
+    tokens.push({
+      type,
+      value,
+      line: startLine,
+      column: startColumn
+    });
+  }
+
+  while (i < source.length) {
+    const startLine = line;
+    const startColumn = column;
+    const rest = source.slice(i);
+
+    if (/^\s/.test(rest)) {
+      advance(rest.match(/^\s+/)[0]);
+      continue;
+    }
+
+    if (rest.startsWith("--")) {
+      const longComment = /^--\[(=*)\[/.exec(rest);
+
+      if (longComment) {
+        const close = `]${longComment[1]}]`;
+        const end = source.indexOf(close, i + longComment[0].length);
+
+        if (end < 0) {
+          throw new SyntaxError("Unclosed long comment");
+        }
+
+        advance(source.slice(i, end + close.length));
+      } else {
+        advance(rest.match(/^--[^\n]*/)[0]);
+      }
+      continue;
+    }
+
+    const longString = /^\[(=*)\[/.exec(rest);
+
+    if (longString) {
+      const close = `]${longString[1]}]`;
+      const end = source.indexOf(close, i + longString[0].length);
+
+      if (end < 0) {
+        throw new SyntaxError("Unclosed long string");
+      }
+
+      const value = source.slice(i, end + close.length);
+      advance(value);
+      add("string", value, startLine, startColumn);
+      continue;
+    }
+
+    if (rest[0] === '"' || rest[0] === "'") {
+      const quote = rest[0];
+      let j = 1;
+      let closed = false;
+
+      while (j < rest.length) {
+        if (rest[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (rest[j] === quote) {
+          j++;
+          closed = true;
+          break;
+        }
+        if (rest[j] === "\n") break;
+        j++;
+      }
+
+      if (!closed) {
+        throw new SyntaxError(`Unclosed string at ${line}:${column}`);
+      }
+
+      const value = rest.slice(0, j);
+      advance(value);
+      add("string", value, startLine, startColumn);
+      continue;
+    }
+
+    const number = /^(?:0[xX][\da-fA-F]+(?:\.[\da-fA-F]*)?(?:[pP][+-]?\d+)?|\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)/.exec(rest);
+
+    if (number) {
+      advance(number[0]);
+      add("number", number[0], startLine, startColumn);
+      continue;
+    }
+
+    const identifier = /^[A-Za-z_]\w*/.exec(rest);
+
+    if (identifier) {
+      const value = identifier[0];
+      advance(value);
+      add(
+        KEYWORDS.has(value) ? "keyword" : "identifier",
+        value,
+        startLine,
+        startColumn
+      );
+      continue;
+    }
+
+    const operator = MULTI_OPS.find((op) => rest.startsWith(op));
+
+    if (operator) {
+      advance(operator);
+      add("operator", operator, startLine, startColumn);
+      continue;
+    }
+
+    if (SINGLE_OPS.includes(rest[0])) {
+      const value = rest[0];
+      advance(value);
+      add("operator", value, startLine, startColumn);
+      continue;
+    }
+
+    throw new SyntaxError(
+      `Unexpected character '${rest[0]}' at ${line}:${column}`
+    );
+  }
+
+  tokens.push({ type: "eof", value: "<eof>", line, column });
+  return tokens;
+}
+
+function unescapeLuaString(raw) {
+  if (raw.startsWith("[")) {
+    const open = /^\[(=*)\[/.exec(raw);
+    if (!open) throw new SyntaxError("Bad long string");
+    const close = `]${open[1]}]`;
+    if (!raw.endsWith(close)) throw new SyntaxError("Bad long string");
+    return raw.slice(open[0].length, raw.length - close.length);
+  }
+
+  const quote = raw[0];
+  if (raw[raw.length - 1] !== quote) {
+    throw new SyntaxError("Bad string");
+  }
+
+  let out = "";
+  const end = raw.length - 1;
+
+  for (let i = 1; i < end;) {
+    if (raw[i] !== "\\") {
+      out += raw[i++];
+      continue;
+    }
+
+    i++;
+    if (i >= end) throw new SyntaxError("Bad escape");
+    const c = raw[i++];
+    const simple = {
+      n: "\n",
+      t: "\t",
+      r: "\r",
+      a: "\u0007",
+      b: "\b",
+      f: "\f",
+      v: "\v",
+      "\\": "\\",
+      "\"": "\"",
+      "'": "'",
+      "\n": "\n"
+    };
+
+    if (Object.prototype.hasOwnProperty.call(simple, c)) {
+      out += simple[c];
+      continue;
+    }
+
+    if (c === "\r") {
+      if (raw[i] === "\n") i++;
+      out += "\n";
+      continue;
+    }
+
+    if (c === "z") {
+      while (i < end && /\s/.test(raw[i])) i++;
+      continue;
+    }
+
+    if (c === "x") {
+      const hex = raw.slice(i, i + 2);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
+        throw new SyntaxError("Bad hex escape");
+      }
+      out += String.fromCharCode(parseInt(hex, 16));
+      i += 2;
+      continue;
+    }
+
+    if (c === "u") {
+      if (raw[i] !== "{") throw new SyntaxError("Bad unicode escape");
+      const j = raw.indexOf("}", i + 1);
+      if (j < 0 || j >= end) throw new SyntaxError("Bad unicode escape");
+      const hex = raw.slice(i + 1, j);
+      if (!/^[0-9a-fA-F]+$/.test(hex)) {
+        throw new SyntaxError("Bad unicode escape");
+      }
+      const cp = parseInt(hex, 16);
+      if (cp > 0x10ffff) throw new SyntaxError("Bad unicode escape");
+      out += String.fromCodePoint(cp);
+      i = j + 1;
+      continue;
+    }
+
+    if (c >= "0" && c <= "9") {
+      let digits = c;
+      for (let k = 0; k < 2; k++) {
+        if (i < end && raw[i] >= "0" && raw[i] <= "9") digits += raw[i++];
+      }
+      const n = Number(digits);
+      if (n > 255) throw new SyntaxError("Bad decimal escape");
+      out += String.fromCharCode(n);
+      continue;
+    }
+
+    throw new SyntaxError(`Bad escape '\\${c}'`);
+  }
+
+  return out;
+}
+
+function tokenSemantic(token) {
+  if (token.type === "keyword") return KEYWORD_ID[token.value];
+  if (token.type === "operator") return OP_ID[token.value];
+  if (token.type === "identifier") return ID.IDENT;
+  if (token.type === "number") return ID.NUMBER;
+  if (token.type === "string") return ID.STRING;
+  return undefined;
+}
+
+function tokenPayload(token) {
+  if (token.type === "identifier" || token.type === "number") return token.value;
+  if (token.type === "string") return unescapeLuaString(token.value);
+  if (token.type === "keyword" && token.value === "type") return "type";
+  return null;
+}
+
+class Syntax {
+  constructor(tokens) {
+    this.tokens = tokens;
+    this.i = 0;
+    this.loop = 0;
+    this.varargOk = true;
+    this.depth = 0;
+  }
+
+  get cur() {
+    return this.tokens[this.i];
+  }
+
+  fail(message) {
+    const tok = this.cur;
+    throw new SyntaxError(`${message} at ${tok.line}:${tok.column}`);
+  }
+
+  pull() {
+    const tok = this.cur;
+    this.i++;
+    return tok;
+  }
+
+  isKw(value) {
+    return this.cur.type === "keyword" && this.cur.value === value;
+  }
+
+  isOp(value) {
+    return this.cur.type === "operator" && this.cur.value === value;
+  }
+
+  isIdent() {
+    return this.cur.type === "identifier";
+  }
+
+  at(offset, type, value) {
+    const tok = this.tokens[this.i + offset];
+    if (!tok) return false;
+    return tok.type === type && tok.value === value;
+  }
+
+  guard() {
+    if (
+      this.isKw("export") ||
+      this.isOp("::") ||
+      this.isOp("->")
+    ) {
+      this.fail(
+        "Unsupported Luau syntax for word-instruction virtualization"
+      );
+    }
+  }
+
+  stopped(stops) {
+    if (this.cur.type === "eof") return stops.has("<eof>");
+    if (this.cur.type === "keyword" && stops.has(this.cur.value)) return true;
+    if (this.cur.type === "operator" && stops.has(this.cur.value)) return true;
+    return false;
+  }
+
+  parseName() {
+    if (!this.isIdent()) this.fail("Expected name");
+    return this.pull().value;
+  }
+
+  parse() {
+    this.parseBlock(new Set(["<eof>"]));
+    if (this.cur.type !== "eof") this.fail("Unexpected trailing token");
+  }
+
+  parseBlock(stops) {
+    while (!this.stopped(stops)) {
+      if (this.cur.type === "eof") this.fail("Unexpected end of source");
+      this.guard();
+      if (this.isOp(";")) {
+        this.pull();
+        continue;
+      }
+      const kind = this.parseStat();
+      if (kind === "return") {
+        if (this.isOp(";")) this.pull();
+        if (!this.stopped(stops)) {
+          this.fail("return must be the last statement in its block");
+        }
+        break;
+      }
+    }
+  }
+
+  parseStat() {
+    this.guard();
+
+    if (this.isKw("local")) {
+      this.pull();
+      if (this.isKw("function")) {
+        this.pull();
+        this.parseName();
+        this.parseFuncbody();
+        return "localfunction";
+      }
+      this.parseName();
+      while (this.isOp(",")) {
+        this.pull();
+        this.parseName();
+      }
+      if (this.isOp("=")) {
+        this.pull();
+        this.parseExplist();
+      }
+      return "local";
+    }
+
+    if (this.isKw("function")) {
+      this.pull();
+      this.parseName();
+      while (this.isOp(".")) {
+        this.pull();
+        this.parseName();
+      }
+      if (this.isOp(":")) {
+        this.pull();
+        this.parseName();
+      }
+      this.parseFuncbody();
+      return "function";
+    }
+
+    if (this.isKw("if")) {
+      this.pull();
+      while (true) {
+        this.parseExpr(1);
+        if (!this.isKw("then")) this.fail("Expected then");
+        this.pull();
+        this.parseBlock(new Set(["else", "elseif", "end"]));
+        if (this.isKw("elseif")) {
+          this.pull();
+          continue;
+        }
+        break;
+      }
+      if (this.isKw("else")) {
+        this.pull();
+        this.parseBlock(new Set(["end"]));
+      }
+      if (!this.isKw("end")) this.fail("Expected end");
+      this.pull();
+      return "if";
+    }
+
+    if (this.isKw("while")) {
+      this.pull();
+      this.parseExpr(1);
+      if (!this.isKw("do")) this.fail("Expected do");
+      this.pull();
+      this.loop++;
+      this.parseBlock(new Set(["end"]));
+      this.loop--;
+      if (!this.isKw("end")) this.fail("Expected end");
+      this.pull();
+      return "while";
+    }
+
+    if (this.isKw("repeat")) {
+      this.pull();
+      this.loop++;
+      this.parseBlock(new Set(["until"]));
+      this.loop--;
+      if (!this.isKw("until")) this.fail("Expected until");
+      this.pull();
+      this.parseExpr(1);
+      return "repeat";
+    }
+
+    if (this.isKw("for")) {
+      this.pull();
+      this.parseName();
+      if (this.isOp("=")) {
+        this.pull();
+        this.parseExpr(1);
+        if (!this.isOp(",")) this.fail("Expected comma");
+        this.pull();
+        this.parseExpr(1);
+        if (this.isOp(",")) {
+          this.pull();
+          this.parseExpr(1);
+        }
+      } else {
+        while (this.isOp(",")) {
+          this.pull();
+          this.parseName();
+        }
+        if (!this.isKw("in")) this.fail("Expected in");
+        this.pull();
+        this.parseExplist();
+      }
+      if (!this.isKw("do")) this.fail("Expected do");
+      this.pull();
+      this.loop++;
+      this.parseBlock(new Set(["end"]));
+      this.loop--;
+      if (!this.isKw("end")) this.fail("Expected end");
+      this.pull();
+      return "for";
+    }
+
+    if (this.isKw("do")) {
+      this.pull();
+      this.parseBlock(new Set(["end"]));
+      if (!this.isKw("end")) this.fail("Expected end");
+      this.pull();
+      return "do";
+    }
+
+    if (this.isKw("return")) {
+      this.pull();
+      if (!this.returnCanStop()) this.parseExplist();
+      return "return";
+    }
+
+    if (this.isKw("break") || this.isKw("continue")) {
+      if (this.loop <= 0) {
+        this.fail(`${this.cur.value} is outside a loop`);
+      }
+      this.pull();
+      return "jump";
+    }
+
+    if (!(this.isIdent() || this.isKw("type") || this.isOp("("))) {
+      this.fail("Invalid statement");
+    }
+
+    const targets = [this.parsePrefix()];
+    while (this.isOp(",")) {
+      this.pull();
+      targets.push(this.parsePrefix());
+    }
+
+    if (this.isOp("=") || Object.prototype.hasOwnProperty.call(COMPOUND_BASE, this.cur.value)) {
+      const compound = this.cur.value !== "=";
+      if (compound && targets.length !== 1) {
+        this.fail("Compound assignment needs one target");
+      }
+      this.pull();
+      if (compound) this.parseExpr(1);
+      else this.parseExplist();
+      return "assign";
+    }
+
+    if (targets.length !== 1 || !this.isCall) {
+      this.fail("Expected call");
+    }
+    return "call";
+  }
+
+  returnCanStop() {
+    return (
+      this.cur.type === "eof" ||
+      this.isOp(";") ||
+      this.isKw("end") ||
+      this.isKw("else") ||
+      this.isKw("elseif") ||
+      this.isKw("until")
+    );
+  }
+
+  parseFuncbody() {
+    if (!this.isOp("(")) this.fail("Expected '('");
+    this.pull();
+    const seen = new Set();
+    const add = (name) => {
+      if (seen.has(name)) this.fail(`Duplicate parameter '${name}'`);
+      seen.add(name);
+    };
+    let vararg = false;
+    if (!this.isOp(")")) {
+      if (this.isOp("...")) {
+        vararg = true;
+        this.pull();
+      } else {
+        add(this.parseName());
+        while (this.isOp(",")) {
+          this.pull();
+          if (this.isOp("...")) {
+            vararg = true;
+            this.pull();
+            break;
+          }
+          add(this.parseName());
+        }
+      }
+    }
+    if (!this.isOp(")")) this.fail("Expected ')'");
+    this.pull();
+    const savedLoop = this.loop;
+    const savedVararg = this.varargOk;
+    this.loop = 0;
+    this.varargOk = vararg;
+    this.parseBlock(new Set(["end"]));
+    this.loop = savedLoop;
+    this.varargOk = savedVararg;
+    if (!this.isKw("end")) this.fail("Expected end");
+    this.pull();
+  }
+
+  parseExplist() {
+    this.parseExpr(1);
+    while (this.isOp(",")) {
+      this.pull();
+      this.parseExpr(1);
+    }
+  }
+
+  enter() {
+    this.depth++;
+    if (this.depth > MAX_DEPTH) this.fail("Expression too deep");
+  }
+
+  leave() {
+    this.depth--;
+  }
+
+  parseExpr(minp) {
+    this.enter();
+    this.guard();
+    if (this.isKw("not") || this.isOp("-") || this.isOp("#")) {
+      this.pull();
+      this.parseExpr(8);
+    } else {
+      this.parseAtom();
+    }
+
+    while (true) {
+      const prec = PREC[this.cur.value];
+      if (prec === undefined || prec < minp) break;
+      const op = this.cur.value;
+      this.pull();
+      const next = RIGHT_ASSOC.has(op) ? prec : prec + 1;
+      this.parseExpr(next);
+    }
+    this.leave();
+  }
+
+  parseAtom() {
+    if (this.isKw("nil") || this.isKw("true") || this.isKw("false")) {
+      this.pull();
+      return;
+    }
+    if (this.cur.type === "number" || this.cur.type === "string") {
+      if (this.cur.type === "string") unescapeLuaString(this.cur.value);
+      this.pull();
+      return;
+    }
+    if (this.isOp("...")) {
+      if (!this.varargOk) this.fail("Cannot use '...' outside a vararg function");
+      this.pull();
+      return;
+    }
+    if (this.isKw("function")) {
+      this.pull();
+      this.parseFuncbody();
+      return;
+    }
+    if (this.isOp("{")) {
+      this.parseTable();
+      return;
+    }
+    if (this.isKw("if")) {
+      this.parseIfExp();
+      return;
+    }
+    if (this.isIdent() || this.isKw("type") || this.isOp("(")) {
+      this.parsePrefix();
+      return;
+    }
+    this.fail("Expected expression");
+  }
+
+  parseIfExp() {
+    this.pull();
+    while (true) {
+      this.parseExpr(1);
+      if (!this.isKw("then")) this.fail("Expected then");
+      this.pull();
+      this.parseExpr(1);
+      if (this.isKw("elseif")) {
+        this.pull();
+        continue;
+      }
+      break;
+    }
+    if (!this.isKw("else")) this.fail("Expected else");
+    this.pull();
+    this.parseExpr(1);
+  }
+
+  parsePrefix() {
+    this.isCall = false;
+    if (this.isOp("(")) {
+      this.pull();
+      this.parseExpr(1);
+      if (!this.isOp(")")) this.fail("Expected ')'");
+      this.pull();
+    } else if (this.isIdent() || this.isKw("type")) {
+      this.pull();
+    } else {
+      this.fail("Expected prefix expression");
+    }
+    this.parseSuffix();
+  }
+
+  parseSuffix() {
+    while (true) {
+      if (this.isOp(".")) {
+        this.isCall = false;
+        this.pull();
+        if (!this.isIdent()) this.fail("Expected field name");
+        this.pull();
+      } else if (this.isOp("[")) {
+        this.isCall = false;
+        this.pull();
+        this.parseExpr(1);
+        if (!this.isOp("]")) this.fail("Expected ']'");
+        this.pull();
+      } else if (this.isOp(":")) {
+        this.pull();
+        if (!this.isIdent()) this.fail("Expected method name");
+        this.pull();
+        this.parseArgs();
+        this.isCall = true;
+      } else if (
+        this.isOp("(") ||
+        this.isOp("{") ||
+        this.cur.type === "string"
+      ) {
+        this.parseArgs();
+        this.isCall = true;
+      } else {
+        break;
+      }
+    }
+  }
+
+  parseArgs() {
+    if (this.isOp("(")) {
+      this.pull();
+      if (!this.isOp(")")) this.parseExplist();
+      if (!this.isOp(")")) this.fail("Expected ')'");
+      this.pull();
+      return;
+    }
+    if (this.isOp("{")) {
+      this.parseTable();
+      return;
+    }
+    if (this.cur.type === "string") {
+      unescapeLuaString(this.cur.value);
+      this.pull();
+      return;
+    }
+    this.fail("Expected arguments");
+  }
+
+  parseTable() {
+    if (!this.isOp("{")) this.fail("Expected '{'");
+    this.pull();
+    while (!this.isOp("}")) {
+      if (this.cur.type === "eof") this.fail("Unclosed table");
+      if (this.isOp("[")) {
+        this.pull();
+        this.parseExpr(1);
+        if (!this.isOp("]")) this.fail("Expected ']'");
+        this.pull();
+        if (!this.isOp("=")) this.fail("Expected '='");
+        this.pull();
+        this.parseExpr(1);
+      } else if (this.isIdent() && this.at(1, "operator", "=")) {
+        this.pull();
+        this.pull();
+        this.parseExpr(1);
+      } else {
+        this.parseExpr(1);
+      }
+      if (this.isOp(",") || this.isOp(";")) this.pull();
+      else if (!this.isOp("}")) this.fail("Expected ',' or '}'");
+    }
+    this.pull();
+  }
+}
+
+function validate(tokens) {
+  new Syntax(tokens).parse();
+}
+
+function u32(n) {
+  const m = 4294967296;
+  return ((n % m) + m) % m;
+}
+
+function macOf(pop, arg, index, salt) {
+  let x = (salt + index * 131 + pop * 17 + arg * 3) % 32768;
+  x = (x * 33 + 7) % 32768;
+  return x;
+}
+
+function packWord(pop, arg, index, salt) {
+  const mac = macOf(pop, arg, index, salt);
+  return pop * 8589934592 + arg * 32768 + mac;
+}
+
+function seal(text, index, salt) {
+  const bytes = Buffer.from(text, "utf8");
+  let key = u32(salt * index + 2654435769);
+  const out = [];
+  for (let j = 0; j < bytes.length; j++) {
+    key = u32(key * 1664525 + 1013904223 + j);
+    out.push(bytes[j] ^ (key % 256));
+  }
+  return out;
+}
+
+function makeRng(seed) {
+  let state = seed >>> 0;
+  if (state === 0) state = 1;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+}
+
+function buildProgram(tokens, seed) {
+  const rng = makeRng(seed);
+  const salt = (rng() % 2147483646) + 1;
+  const words = [];
+  const cells = [];
+  const significant = tokens.filter((token) => token.type !== "eof");
+
+  for (let index = 0; index < significant.length; index++) {
+    const token = significant[index];
+    const semantic = tokenSemantic(token);
+    if (semantic === undefined) {
+      throw new SyntaxError(`Unknown token '${token.value}'`);
+    }
+    const payload = tokenPayload(token);
+    let arg = ARG_NONE;
+    if (payload !== null) {
+      cells.push(seal(payload, cells.length + 1, salt));
+      arg = cells.length;
+    }
+    words.push(null);
+    words[index] = { semantic, arg };
+  }
+
+  const pops = [];
+  const used = new Set();
+  while (pops.length < 63) {
+    const pop = (rng() % 4000) + 1;
+    if (!used.has(pop)) {
+      used.add(pop);
+      pops.push(pop);
+    }
+  }
+
+  const popBySemantic = new Map();
+  for (let semantic = 1; semantic <= 63; semantic++) {
+    popBySemantic.set(semantic, pops[semantic - 1]);
+  }
+
+  const map = {};
+  for (const [semantic, pop] of popBySemantic) {
+    map[pop] = semantic;
+  }
+
+  const packed = words.map((word, index) => {
+    const pop = popBySemantic.get(word.semantic);
+    return packWord(pop, word.arg, index, salt);
+  });
+
+  for (let index = 0; index < packed.length; index++) {
+    const word = packed[index];
+    if (!Number.isSafeInteger(word)) {
+      throw new Error("Instruction word is not a safe integer");
+    }
+    const mac = word % 32768;
+    const rest = (word - mac) / 32768;
+    const arg = rest % 262144;
+    const pop = (rest - arg) / 262144;
+    if (macOf(pop, arg, index, salt) !== mac || map[pop] === undefined) {
+      throw new Error("Instruction pack check failed");
+    }
+  }
+
+  const header = macOf(0, packed.length, 0, salt);
+
+  return { salt, header, cells, words: packed, map };
+}
+
+function luaRows(values, width) {
+  const rows = [];
+  for (let i = 0; i < values.length; i += width) {
+    rows.push(values.slice(i, i + width).join(","));
+  }
+  return rows.join(",\n");
+}
+
+function fill(template, dict) {
+  const keys = Object.keys(dict).sort((a, b) => b.length - a.length);
+  let out = template;
+  for (const key of keys) {
+    out = out.split(`@@${key}@@`).join(String(dict[key]));
+  }
+  const leftover = out.match(/@@[A-Z0-9_]+@@/);
+  if (leftover) {
+    throw new Error(`Unreplaced template marker ${leftover[0]}`);
+  }
+  return out;
+}
+
+function emitLuau(program, factory) {
+  const cells = program.cells.map((cell) => `{${cell.join(",")}}`).join(",\n");
+  const words = luaRows(program.words, 8);
+  const map = Object.keys(program.map)
+    .map((pop) => `[${pop}]=${program.map[pop]}`)
+    .join(",");
+
+  const template = `-- VXC-WORD-INSN-8
+local E=_G
+local Z=@@SALT@@
+local H=@@HDR@@
+local C={
+@@CELLS@@
+}
+local W={
+@@WORDS@@
+}
+local M={@@MAP@@}
+local NONE=@@ARGNONE@@
+local cache={}
+local pc=1
+local function B(m)
+error("vxc:"..m.."@"..tostring(pc),0)
+end
+local function u32(n)
+return n%4294967296
+end
+local function bxor(a,b)
+local r,bit=0,1
+for _=1,8 do
+local aa,bb=a%2,b%2
+if aa~=bb then r=r+bit end
+a=(a-aa)/2
+b=(b-bb)/2
+bit=bit*2
+end
+return r
+end
+local function G(i)
+local hit=cache[i]
+if hit~=nil then return hit end
+local raw=C[i]
+if raw==nil then B("cell") end
+local key=u32(Z*i+2654435769)
+local out={}
+for j=1,#raw do
+key=u32(key*1664525+1013904223+(j-1))
+out[j]=string.char(bxor(raw[j],key%256))
+end
+local s=table.concat(out)
+cache[i]=s
+return s
+end
+local function check()
+local n=#W
+local x=(Z+n*3)%32768
+x=(x*33+7)%32768
+if x~=H then B("hdr") end
+end
+local sem,arg,txt
+local nsem,narg,ntxt
+local loop_depth=0
+local vararg_ok=true
+local depth=0
+local read_tok,pull
+local parse_block,parse_stat,parse_expr,parse_explist
+local parse_name,parse_funcbody,parse_prefix,apply_suffix
+local parse_args,parse_table,parse_ifexp,parse_atom
+local SELF=string.char(115,101,108,102)
+read_tok=function()
+if pc>#W then return @@EOF@@,NONE,nil end
+local w=W[pc]
+local mac=w%32768
+local t=(w-mac)/32768
+local a=t%262144
+local pop=(t-a)/262144
+local idx=pc-1
+local x=(Z+idx*131+pop*17+a*3)%32768
+x=(x*33+7)%32768
+if x~=mac then B("mac") end
+local s=M[pop]
+if s==nil then B("op") end
+pc=pc+1
+local text=nil
+if a~=NONE then text=G(a) end
+return s,a,text
+end
+pull=function()
+sem,arg,txt=nsem,narg,ntxt
+nsem,narg,ntxt=read_tok()
+end
+local function is_stop(list)
+for i=1,#list do
+if sem==list[i] then return true end
+end
+return false
+end
+local function guard()
+if sem==@@EXPORT@@ or sem==@@COLON2@@ or sem==@@ARROW@@ then B("unsupported") end
+end
+parse_name=function()
+if sem~=@@IDENT@@ then B("name") end
+local n=txt
+pull()
+return n
+end
+parse_explist=function()
+local list={parse_expr(1)}
+while sem==@@COMMA@@ do
+pull()
+list[#list+1]=parse_expr(1)
+end
+return list
+end
+parse_funcbody=function()
+if sem~=@@LPAREN@@ then B("paren") end
+pull()
+local params={}
+local vararg=false
+local seen={}
+local function addp(name)
+if seen[name] then B("param") end
+seen[name]=true
+params[#params+1]=name
+end
+if sem~=@@RPAREN@@ then
+if sem==@@DOT3@@ then
+vararg=true
+pull()
+else
+addp(parse_name())
+while sem==@@COMMA@@ do
+pull()
+if sem==@@DOT3@@ then
+vararg=true
+pull()
+break
+end
+addp(parse_name())
+end
+end
+end
+if sem~=@@RPAREN@@ then B("paren") end
+pull()
+local saved_loop=loop_depth
+local saved_va=vararg_ok
+loop_depth=0
+vararg_ok=vararg
+local body=parse_block({@@END@@})
+loop_depth=saved_loop
+vararg_ok=saved_va
+if sem~=@@END@@ then B("end") end
+pull()
+return params,vararg,body
+end
+parse_args=function()
+if sem==@@LPAREN@@ then
+pull()
+local list={}
+if sem~=@@RPAREN@@ then list=parse_explist() end
+if sem~=@@RPAREN@@ then B("paren") end
+pull()
+return list
+elseif sem==@@LBRACE@@ then
+return {parse_table()}
+elseif sem==@@STRING@@ then
+local node={k=124,n=txt}
+pull()
+return {node}
+end
+B("args")
+end
+apply_suffix=function(e)
+while true do
+if sem==@@DOT@@ then
+pull()
+if sem~=@@IDENT@@ then B("name") end
+local n=txt
+pull()
+e={k=133,e=e,n=n}
+elseif sem==@@LBRACK@@ then
+pull()
+local ix=parse_expr(1)
+if sem~=@@RBRACK@@ then B("bracket") end
+pull()
+e={k=132,e=e,i=ix}
+elseif sem==@@COLON@@ then
+pull()
+if sem~=@@IDENT@@ then B("name") end
+local n=txt
+pull()
+e={k=130,e=e,n=n,a=parse_args()}
+elseif sem==@@LPAREN@@ or sem==@@LBRACE@@ or sem==@@STRING@@ then
+e={k=129,f=e,a=parse_args()}
+else
+break
+end
+end
+return e
+end
+parse_prefix=function()
+local e
+if sem==@@LPAREN@@ then
+pull()
+e=parse_expr(1)
+if sem~=@@RPAREN@@ then B("paren") end
+pull()
+elseif sem==@@IDENT@@ or sem==@@TYPE@@ then
+e={k=125,n=txt}
+pull()
+else
+B("prefix")
+end
+return apply_suffix(e)
+end
+parse_table=function()
+if sem~=@@LBRACE@@ then B("brace") end
+pull()
+local fields={}
+while sem~=@@RBRACE@@ do
+if sem==@@EOF@@ then B("brace") end
+if sem==@@LBRACK@@ then
+pull()
+local key=parse_expr(1)
+if sem~=@@RBRACK@@ then B("bracket") end
+pull()
+if sem~=@@ASSIGN@@ then B("assign") end
+pull()
+fields[#fields+1]={k=2,key=key,val=parse_expr(1)}
+elseif sem==@@IDENT@@ and nsem==@@ASSIGN@@ then
+local key={k=124,n=txt}
+pull()
+pull()
+fields[#fields+1]={k=2,key=key,val=parse_expr(1)}
+else
+fields[#fields+1]={k=1,val=parse_expr(1)}
+end
+if sem==@@COMMA@@ or sem==@@SEMI@@ then
+pull()
+elseif sem~=@@RBRACE@@ then
+B("table")
+end
+end
+pull()
+return {k=128,f=fields}
+end
+parse_ifexp=function()
+pull()
+local arms={}
+while true do
+local c=parse_expr(1)
+if sem~=@@THEN@@ then B("then") end
+pull()
+local v=parse_expr(1)
+arms[#arms+1]={c=c,v=v}
+if sem==@@ELSEIF@@ then pull() else break end
+end
+if sem~=@@ELSE@@ then B("else") end
+pull()
+return {k=135,a=arms,e=parse_expr(1)}
+end
+parse_atom=function()
+if sem==@@NIL@@ then
+pull()
+return {k=121}
+elseif sem==@@FALSE@@ or sem==@@TRUE@@ then
+local b=sem==@@TRUE@@
+pull()
+return {k=122,n=b}
+elseif sem==@@NUMBER@@ then
+local n=tonumber(txt)
+if n==nil then B("number") end
+pull()
+return {k=123,n=n}
+elseif sem==@@STRING@@ then
+local s=txt
+pull()
+return {k=124,n=s}
+elseif sem==@@DOT3@@ then
+if not vararg_ok then B("vararg") end
+pull()
+return {k=134}
+elseif sem==@@FUNCTION@@ then
+pull()
+local params,vararg,body=parse_funcbody()
+return {k=131,p=params,v=vararg,b=body}
+elseif sem==@@LBRACE@@ then
+return parse_table()
+elseif sem==@@IF@@ then
+return parse_ifexp()
+elseif sem==@@LPAREN@@ or sem==@@IDENT@@ or sem==@@TYPE@@ then
+return parse_prefix()
+end
+B("expr")
+end
+local PREC={
+[@@OR@@]=1,[@@AND@@]=2,
+[@@EQ@@]=3,[@@NE@@]=3,[@@LT@@]=3,[@@GT@@]=3,[@@LE@@]=3,[@@GE@@]=3,
+[@@CONCAT@@]=4,
+[@@ADD@@]=5,[@@SUB@@]=5,
+[@@MUL@@]=6,[@@DIV@@]=6,[@@FLOORDIV@@]=6,[@@MOD@@]=6,
+[@@POW@@]=8
+}
+parse_expr=function(minp)
+depth=depth+1
+if depth>@@MAXDEPTH@@ then B("depth") end
+guard()
+local left
+if sem==@@NOT@@ or sem==@@LEN@@ or sem==@@SUB@@ then
+local op=sem
+pull()
+left={k=127,o=op,e=parse_expr(8)}
+else
+left=parse_atom()
+end
+while true do
+local p=PREC[sem]
+if p==nil or p<minp then break end
+local op=sem
+pull()
+local nxt=p+1
+if op==@@POW@@ or op==@@CONCAT@@ then nxt=p end
+left={k=126,o=op,l=left,r=parse_expr(nxt)}
+end
+depth=depth-1
+return left
+end
+local function lvalue(node)
+return node.k==125 or node.k==133 or node.k==132
+end
+parse_block=function(stops)
+local stats={}
+while not is_stop(stops) do
+if sem==@@EOF@@ then B("eof") end
+guard()
+if sem==@@SEMI@@ then
+pull()
+else
+local st=parse_stat()
+stats[#stats+1]=st
+if st.k==111 then
+if sem==@@SEMI@@ then pull() end
+if not is_stop(stops) then B("return") end
+break
+end
+end
+end
+return {k=101,s=stats}
+end
+parse_stat=function()
+guard()
+if sem==@@LOCAL@@ then
+pull()
+if sem==@@FUNCTION@@ then
+pull()
+local name=parse_name()
+local params,vararg,body=parse_funcbody()
+return {k=115,n=name,p=params,v=vararg,b=body}
+end
+local names={parse_name()}
+while sem==@@COMMA@@ do
+pull()
+names[#names+1]=parse_name()
+end
+local exprs={}
+if sem==@@ASSIGN@@ then
+pull()
+exprs=parse_explist()
+end
+return {k=102,n=names,e=exprs}
+end
+if sem==@@FUNCTION@@ then
+pull()
+local path={parse_name()}
+while sem==@@DOT@@ do
+pull()
+path[#path+1]=parse_name()
+end
+local method=nil
+if sem==@@COLON@@ then
+pull()
+method=parse_name()
+end
+local params,vararg,body=parse_funcbody()
+if method then
+for i=1,#params do
+if params[i]==SELF then B("param") end
+end
+local np={SELF}
+for i=1,#params do np[#np+1]=params[i] end
+params=np
+end
+return {k=114,path=path,method=method,p=params,v=vararg,b=body}
+end
+if sem==@@IF@@ then
+pull()
+local arms={}
+while true do
+local cond=parse_expr(1)
+if sem~=@@THEN@@ then B("then") end
+pull()
+local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@})
+arms[#arms+1]={c=cond,b=body}
+if sem==@@ELSEIF@@ then pull() else break end
+end
+local elsebody=nil
+if sem==@@ELSE@@ then
+pull()
+elsebody=parse_block({@@END@@})
+end
+if sem~=@@END@@ then B("end") end
+pull()
+return {k=105,a=arms,e=elsebody}
+end
+if sem==@@WHILE@@ then
+pull()
+local cond=parse_expr(1)
+if sem~=@@DO@@ then B("do") end
+pull()
+loop_depth=loop_depth+1
+local body=parse_block({@@END@@})
+loop_depth=loop_depth-1
+if sem~=@@END@@ then B("end") end
+pull()
+return {k=106,c=cond,b=body}
+end
+if sem==@@REPEAT@@ then
+pull()
+loop_depth=loop_depth+1
+local body=parse_block({@@UNTIL@@})
+loop_depth=loop_depth-1
+if sem~=@@UNTIL@@ then B("until") end
+pull()
+local cond=parse_expr(1)
+return {k=107,b=body,c=cond}
+end
+if sem==@@FOR@@ then
+pull()
+local names={parse_name()}
+if sem==@@ASSIGN@@ then
+pull()
+local init=parse_expr(1)
+if sem~=@@COMMA@@ then B("comma") end
+pull()
+local limit=parse_expr(1)
+local step=nil
+if sem==@@COMMA@@ then
+pull()
+step=parse_expr(1)
+end
+if sem~=@@DO@@ then B("do") end
+pull()
+loop_depth=loop_depth+1
+local body=parse_block({@@END@@})
+loop_depth=loop_depth-1
+if sem~=@@END@@ then B("end") end
+pull()
+return {k=108,n=names[1],i=init,l=limit,s=step,b=body}
+end
+while sem==@@COMMA@@ do
+pull()
+names[#names+1]=parse_name()
+end
+if sem~=@@IN@@ then B("in") end
+pull()
+local exprs=parse_explist()
+if sem~=@@DO@@ then B("do") end
+pull()
+loop_depth=loop_depth+1
+local body=parse_block({@@END@@})
+loop_depth=loop_depth-1
+if sem~=@@END@@ then B("end") end
+pull()
+return {k=109,n=names,e=exprs,b=body}
+end
+if sem==@@DO@@ then
+pull()
+local body=parse_block({@@END@@})
+if sem~=@@END@@ then B("end") end
+pull()
+return {k=110,b=body}
+end
+if sem==@@RETURN@@ then
+pull()
+local exprs={}
+if sem~=@@ELSE@@ and sem~=@@ELSEIF@@ and sem~=@@END@@ and sem~=@@UNTIL@@ and sem~=@@EOF@@ and sem~=@@SEMI@@ then
+exprs=parse_explist()
+end
+return {k=111,e=exprs}
+end
+if sem==@@BREAK@@ then
+if loop_depth<=0 then B("break") end
+pull()
+return {k=112}
+end
+if sem==@@CONTINUE@@ then
+if loop_depth<=0 then B("continue") end
+pull()
+return {k=113}
+end
+if sem==@@LPAREN@@ or sem==@@IDENT@@ or sem==@@TYPE@@ then
+local targets={parse_prefix()}
+while sem==@@COMMA@@ do
+pull()
+targets[#targets+1]=parse_prefix()
+end
+if sem==@@ASSIGN@@ or sem==@@ADD_EQ@@ or sem==@@SUB_EQ@@ or sem==@@MUL_EQ@@ or sem==@@DIV_EQ@@ or sem==@@MOD_EQ@@ or sem==@@POW_EQ@@ then
+for i=1,#targets do
+if not lvalue(targets[i]) then B("lvalue") end
+end
+local compound=sem~=@@ASSIGN@@
+local base=nil
+if compound then
+if #targets~=1 then B("assign") end
+if sem==@@ADD_EQ@@ then base=@@ADD@@
+elseif sem==@@SUB_EQ@@ then base=@@SUB@@
+elseif sem==@@MUL_EQ@@ then base=@@MUL@@
+elseif sem==@@DIV_EQ@@ then base=@@DIV@@
+elseif sem==@@MOD_EQ@@ then base=@@MOD@@
+elseif sem==@@POW_EQ@@ then base=@@POW@@
+end
+end
+pull()
+if compound then
+return {k=103,t=targets,e={parse_expr(1)},o=base}
+end
+return {k=103,t=targets,e=parse_explist(),o=false}
+end
+if #targets~=1 then B("call") end
+local c=targets[1]
+if c.k~=129 and c.k~=130 then B("call") end
+return {k=104,c=c}
+end
+B("stat")
+end
+local SBR={}
+local SCT={}
+local SRT={}
+local function P(...)
+return {n=select("#",...),...}
+end
+local function U(r)
+return table.unpack(r,1,r.n)
+end
+local function truthy(v)
+return not (v==nil or v==false)
+end
+local function newscope(parent)
+return {
+parent=parent,
+has={},
+map={},
+va=parent and parent.va or nil,
+va_flag=parent and parent.va_flag or false
+}
+end
+local function capture(scope)
+if scope==nil then return nil end
+local has={}
+for k,v in pairs(scope.has) do
+if v then has[k]=true end
+end
+return {parent=capture(scope.parent),has=has,map=scope.map}
+end
+local function lookup(scope,name)
+local s=scope
+while s do
+if s.has[name] then return s.map[name] end
+s=s.parent
+end
+return E[name]
+end
+local function assign_name(scope,name,value)
+local s=scope
+while s do
+if s.has[name] then s.map[name]=value return end
+s=s.parent
+end
+E[name]=value
+end
+local function declare(scope,name,value)
+scope.has[name]=true
+scope.map[name]=value
+end
+local function bin_op(op,a,b)
+if op==@@ADD@@ then return a+b end
+if op==@@SUB@@ then return a-b end
+if op==@@MUL@@ then return a*b end
+if op==@@DIV@@ then return a/b end
+if op==@@FLOORDIV@@ then return a//b end
+if op==@@MOD@@ then return a%b end
+if op==@@POW@@ then return a^b end
+if op==@@CONCAT@@ then return a..b end
+if op==@@EQ@@ then return a==b end
+if op==@@NE@@ then return a~=b end
+if op==@@LT@@ then return a<b end
+if op==@@GT@@ then return a>b end
+if op==@@LE@@ then return a<=b end
+if op==@@GE@@ then return a>=b end
+B("bin")
+end
+local eval_block,eval_stat,eval_expr,eval_explist,eval_multi,eval_call,eval_method,make_fn
+local function prep_slot(node,scope)
+if node.k==125 then return {k=1,n=node.n} end
+if node.k==133 then return {k=2,t=eval_expr(node.e,scope),n=node.n} end
+if node.k==132 then return {k=3,t=eval_expr(node.e,scope),i=eval_expr(node.i,scope)} end
+B("lvalue")
+end
+local function read_slot(slot,scope)
+if slot.k==1 then return lookup(scope,slot.n) end
+if slot.k==2 then return slot.t[slot.n] end
+return slot.t[slot.i]
+end
+local function write_slot(slot,scope,value)
+if slot.k==1 then assign_name(scope,slot.n,value)
+elseif slot.k==2 then slot.t[slot.n]=value
+else slot.t[slot.i]=value end
+end
+make_fn=function(proto)
+return function(...)
+local args=P(...)
+local s={
+parent=proto.cap,
+has={},
+map={},
+va=nil,
+va_flag=false
+}
+for i=1,#proto.p do
+s.has[proto.p[i]]=true
+s.map[proto.p[i]]=args[i]
+end
+if proto.v then
+local va={n=0}
+for i=#proto.p+1,args.n do
+va.n=va.n+1
+va[va.n]=args[i]
+end
+s.va=va
+s.va_flag=true
+end
+local sig=eval_block(proto.b,s)
+if type(sig)=="table" and sig[1]==SRT then return U(sig[2]) end
+if sig==SBR or sig==SCT then B("loop") end
+end
+end
+eval_call=function(node,scope)
+local fn=eval_expr(node.f,scope)
+local args=eval_explist(node.a,scope)
+return P(fn(U(args)))
+end
+eval_method=function(node,scope)
+local obj=eval_expr(node.e,scope)
+local fn=obj[node.n]
+local args=eval_explist(node.a,scope)
+local all={n=args.n+1}
+all[1]=obj
+for i=1,args.n do all[i+1]=args[i] end
+return P(fn(U(all)))
+end
+eval_multi=function(node,scope)
+if node.k==129 then return eval_call(node,scope) end
+if node.k==130 then return eval_method(node,scope) end
+if node.k==134 then
+if not scope.va_flag then B("vararg") end
+return scope.va
+end
+return {n=1,[1]=eval_expr(node,scope)}
+end
+eval_explist=function(list,scope)
+local r={n=0}
+if #list==0 then return r end
+for i=1,#list-1 do
+r.n=r.n+1
+r[r.n]=eval_expr(list[i],scope)
+end
+local last=list[#list]
+if last.k==129 or last.k==130 or last.k==134 then
+local p=eval_multi(last,scope)
+for i=1,p.n do
+r.n=r.n+1
+r[r.n]=p[i]
+end
+else
+r.n=r.n+1
+r[r.n]=eval_expr(last,scope)
+end
+return r
+end
+eval_expr=function(node,scope)
+depth=depth+1
+if depth>@@MAXDEPTH@@ then B("depth") end
+local result
+if node.k==121 then result=nil
+elseif node.k==122 then result=node.n
+elseif node.k==123 then result=node.n
+elseif node.k==124 then result=node.n
+elseif node.k==125 then result=lookup(scope,node.n)
+elseif node.k==134 or node.k==129 or node.k==130 then result=eval_multi(node,scope)[1]
+elseif node.k==127 then
+local v=eval_expr(node.e,scope)
+if node.o==@@NOT@@ then result=not v
+elseif node.o==@@SUB@@ then result=-v
+elseif node.o==@@LEN@@ then result=#v
+else B("un") end
+elseif node.k==126 then
+if node.o==@@AND@@ then
+local a=eval_expr(node.l,scope)
+if not truthy(a) then result=a else result=eval_expr(node.r,scope) end
+elseif node.o==@@OR@@ then
+local a=eval_expr(node.l,scope)
+if truthy(a) then result=a else result=eval_expr(node.r,scope) end
+else
+result=bin_op(node.o,eval_expr(node.l,scope),eval_expr(node.r,scope))
+end
+elseif node.k==128 then
+local t={}
+local idx=0
+for i=1,#node.f do
+local f=node.f[i]
+if f.k==2 then
+t[eval_expr(f.key,scope)]=eval_expr(f.val,scope)
+else
+local last=i==#node.f
+if last and (f.val.k==129 or f.val.k==130 or f.val.k==134) then
+local p=eval_multi(f.val,scope)
+for j=1,p.n do idx=idx+1 t[idx]=p[j] end
+else
+idx=idx+1
+t[idx]=eval_expr(f.val,scope)
+end
+end
+end
+result=t
+elseif node.k==131 then
+result=make_fn({p=node.p,v=node.v,b=node.b,cap=capture(scope)})
+elseif node.k==132 then
+result=eval_expr(node.e,scope)[eval_expr(node.i,scope)]
+elseif node.k==133 then
+result=eval_expr(node.e,scope)[node.n]
+elseif node.k==135 then
+result=nil
+local hit=false
+for i=1,#node.a do
+if truthy(eval_expr(node.a[i].c,scope)) then
+result=eval_expr(node.a[i].v,scope)
+hit=true
+break
+end
+end
+if not hit then result=eval_expr(node.e,scope) end
+else
+B("expr")
+end
+depth=depth-1
+return result
+end
+local function bind_func(node,scope)
+local proto={p=node.p,v=node.v,b=node.b,cap=capture(scope)}
+local fn=make_fn(proto)
+if node.method then
+local obj=lookup(scope,node.path[1])
+for i=2,#node.path do obj=obj[node.path[i]] end
+obj[node.method]=fn
+elseif #node.path==1 then
+assign_name(scope,node.path[1],fn)
+else
+local obj=lookup(scope,node.path[1])
+for i=2,#node.path-1 do obj=obj[node.path[i]] end
+obj[node.path[#node.path]]=fn
+end
+end
+eval_stat=function(node,scope)
+if node.k==102 then
+local vals={n=0}
+if #node.e>0 then vals=eval_explist(node.e,scope) end
+for i=1,#node.n do declare(scope,node.n[i],vals[i]) end
+return nil
+elseif node.k==115 then
+declare(scope,node.n,nil)
+local fn=make_fn({p=node.p,v=node.v,b=node.b,cap=capture(scope)})
+scope.map[node.n]=fn
+return nil
+elseif node.k==114 then
+bind_func(node,scope)
+return nil
+elseif node.k==103 then
+if node.o then
+local slot=prep_slot(node.t[1],scope)
+local cur=read_slot(slot,scope)
+local v=eval_expr(node.e[1],scope)
+write_slot(slot,scope,bin_op(node.o,cur,v))
+return nil
+end
+local slots={}
+for i=1,#node.t do slots[i]=prep_slot(node.t[i],scope) end
+local vals=eval_explist(node.e,scope)
+for i=1,#slots do write_slot(slots[i],scope,vals[i]) end
+return nil
+elseif node.k==104 then
+eval_multi(node.c,scope)
+return nil
+elseif node.k==105 then
+for i=1,#node.a do
+if truthy(eval_expr(node.a[i].c,scope)) then
+return eval_block(node.a[i].b,newscope(scope))
+end
+end
+if node.e then return eval_block(node.e,newscope(scope)) end
+return nil
+elseif node.k==106 then
+while true do
+if not truthy(eval_expr(node.c,scope)) then break end
+local sig=eval_block(node.b,newscope(scope))
+if sig==SBR then break end
+if sig~=SCT and sig~=nil then return sig end
+end
+return nil
+elseif node.k==107 then
+while true do
+local s=newscope(scope)
+local sig=eval_block(node.b,s)
+if sig==SBR then break end
+if sig~=SCT and sig~=nil then return sig end
+if truthy(eval_expr(node.c,s)) then break end
+end
+return nil
+elseif node.k==108 then
+local idx=eval_expr(node.i,scope)
+local limit=eval_expr(node.l,scope)
+local step=1
+if node.s~=nil then step=eval_expr(node.s,scope) end
+if step==0 then B("step") end
+while (step>0 and idx<=limit) or (step<0 and idx>=limit) do
+local s=newscope(scope)
+declare(s,node.n,idx)
+local sig=eval_block(node.b,s)
+if sig==SBR then break end
+if sig~=SCT and sig~=nil then return sig end
+idx=idx+step
+end
+return nil
+elseif node.k==109 then
+local pack=eval_explist(node.e,scope)
+local iter,state,var=pack[1],pack[2],pack[3]
+while true do
+local vals=P(iter(state,var))
+if vals[1]==nil then break end
+var=vals[1]
+local s=newscope(scope)
+for i=1,#node.n do declare(s,node.n[i],vals[i]) end
+local sig=eval_block(node.b,s)
+if sig==SBR then break end
+if sig~=SCT and sig~=nil then return sig end
+end
+return nil
+elseif node.k==110 then
+return eval_block(node.b,newscope(scope))
+elseif node.k==111 then
+return {SRT,eval_explist(node.e,scope)}
+elseif node.k==112 then
+return SBR
+elseif node.k==113 then
+return SCT
+end
+B("stat")
+end
+eval_block=function(block,scope)
+for i=1,#block.s do
+local sig=eval_stat(block.s[i],scope)
+if sig~=nil then return sig end
+end
+return nil
+end
+local function vx_run(...)
+check()
+pc=1
+loop_depth=0
+vararg_ok=true
+depth=0
+nsem,narg,ntxt=read_tok()
+pull()
+local root={
+parent=nil,
+has={},
+map={},
+va=P(...),
+va_flag=true
+}
+local ast=parse_block({@@EOF@@})
+if sem~=@@EOF@@ then B("tail") end
+local sig=eval_block(ast,root)
+if type(sig)=="table" and sig[1]==SRT then return U(sig[2]) end
+end
+`;
+
+  const body = fill(template, {
+    SALT: program.salt,
+    HDR: program.header,
+    CELLS: cells,
+    WORDS: words,
+    MAP: map,
+    ARGNONE: ARG_NONE,
+    MAXDEPTH: MAX_DEPTH,
+    ...ID
+  });
+
+  if (factory) {
+    return `${body}return function(vxe,...)\nif vxe~=nil then E=vxe end\nreturn vx_run(...)\nend\n`;
+  }
+  return `${body}return vx_run(...)\n`;
+}
+
+function hashText(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+export function protectWords(source, options = {}) {
+  if (typeof source !== "string") {
+    throw new TypeError("Source must be a string.");
+  }
   if (!source.trim()) {
     throw new Error("Empty Luau source.");
   }
-
-  if (Buffer.byteLength(source, "utf8") > MAX_SOURCE_SIZE) {
-    throw new Error("Source code too large.");
-  }
-
   if (source.includes("\0")) {
     throw new Error("Source contains invalid null character.");
   }
+  if (Buffer.byteLength(source, "utf8") > MAX_SOURCE_SIZE) {
+    throw new Error("Source code too large.");
+  }
+  if (!options || typeof options !== "object" || Array.isArray(options)) {
+    throw new TypeError("Invalid options object.");
+  }
 
   const tokens = tokenize(source);
-  const significant = tokens.filter(
-    token => token.type !== "eof"
-  );
-
+  const significant = tokens.filter((token) => token.type !== "eof");
   if (significant.length > MAX_TOKENS) {
     throw new Error("Source contains too many tokens.");
   }
 
-  const sourceIntegrity = hashTokens(tokens);
+  validate(tokens);
 
-  const transformed = options.compact === false
-    ? source
-    : compactTokens(tokens);
+  const seed = Number.isInteger(options.seed)
+    ? options.seed >>> 0
+    : randomInt(1, 2147483646);
 
-  const outputTokens = tokenize(transformed);
-  const outputIntegrity = hashTokens(outputTokens);
+  const program = buildProgram(tokens, seed || 1);
+  const luau = emitLuau(program, options.factory === true);
 
-  if (sourceIntegrity !== outputIntegrity) {
-    throw new Error("Transformation integrity check failed.");
-  }
+  const canonical = significant
+    .map((token) => `${token.type}:${token.value}`)
+    .join("\u001f");
 
   return {
-    format: "VXC-LUAU-SOURCE-1",
-    version: "7.1.0",
+    format: "VXC-WORD-INSN-1",
+    version: "8.0.0",
     extension: ".luau",
-    protection: "VXC-SOURCE-TRANSFORM-1",
-
+    protection: "VXC-WORD-INSN-8",
     transforms: {
       commentStripping: true,
-      whitespaceCompaction: options.compact !== false,
+      whitespaceCompaction: true,
       stringPreservation: true,
       tokenIntegrityCheck: true,
-      identifierRenaming: false
+      identifierRenaming: false,
+      perWordInstruction: true,
+      wholeScriptBlob: false,
+      keywordPlaintext: false,
+      literalSealing: true,
+      instructionMac: true,
+      loadstring: false
     },
-
     tokenCount: significant.length,
+    instructionCount: program.words.length,
+    cellCount: program.cells.length,
     originalBytes: Buffer.byteLength(source, "utf8"),
-    outputBytes: Buffer.byteLength(transformed, "utf8"),
-
-    sourceIntegrity,
-    outputIntegrity,
-
-    source: transformed
+    outputBytes: Buffer.byteLength(luau, "utf8"),
+    sourceIntegrity: hashText(canonical),
+    outputIntegrity: hashText(program.words.join(",")),
+    source: luau
   };
+}
+
+export function exportLuau(source, options = {}) {
+  return protectWords(source, options);
 }
