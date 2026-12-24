@@ -1,8 +1,13 @@
-
 {
   "version": 2,
   "functions": {
     "api/obfuscate.js": {
+      "maxDuration": 10
+    },
+    "api/export-luau.js": {
+      "maxDuration": 10
+    },
+    "api/authorize.js": {
       "maxDuration": 10
     }
   }
