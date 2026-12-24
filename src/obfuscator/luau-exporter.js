@@ -978,16 +978,18 @@ function seal(text, index, salt) {
   return out;
 }
 
-// Stage 1: use the platform CSPRNG for every randomized decision.
-// A deterministic LCG exposes a recoverable sequence once enough output
-// values are observed. randomInt() uses Node's cryptographic random source.
-function makeRng() {
-  return () => randomInt(0, 0x100000000);
+function makeRng(seed) {
+  let state = seed >>> 0;
+  if (state === 0) state = 1;
+  return () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
 }
 
-function buildProgram(tokens) {
-  const rng = makeRng();
-  const salt = randomInt(1, 2147483647);
+function buildProgram(tokens, seed) {
+  const rng = makeRng(seed);
+  const salt = (rng() % 2147483646) + 1;
   const words = [];
   const cells = [];
   const significant = tokens.filter((token) => token.type !== "eof");
@@ -1080,7 +1082,7 @@ function emitLuau(program, factory) {
     .map((pop) => `[${pop}]=${program.map[pop]}`)
     .join(",");
 
-  const template = `-- VXC-WORD-INSN-8
+  const template = `-- VXC-WORD-INSN-8 | VXC-GUARD-1
 local E
 do
 local list={}
@@ -1159,11 +1161,47 @@ local s=table.concat(out)
 cache[i]=s
 return s
 end
+-- VXC GUARD PROTECTION 1
+-- Full package validation runs before the VM parses or executes any instruction.
 local function check()
 local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
-if x~=H then B("hdr") end
+if x~=H then B("guard:header") end
+if n<=0 or n>50000 then B("guard:word-count") end
+if type(C)~="table" or type(W)~="table" or type(M)~="table" then B("guard:tables") end
+-- Validate every instruction word, not only the next word being executed.
+for i=1,n do
+local w=W[i]
+if type(w)~="number" or w<0 or w%1~=0 then B("guard:word-type") end
+local mac=w%32768
+local t=math.floor(w/32768)
+local a=t%262144
+local pop=math.floor(t/262144)
+if M[pop]==nil then B("guard:opcode") end
+if a~=NONE and (a<1 or a>#C or a%1~=0) then B("guard:operand") end
+local expected=(Z+(i-1)*131+pop*17+a*3)%32768
+expected=(expected*33+7)%32768
+if mac~=expected then B("guard:word-integrity") end
+end
+-- Validate every sealed payload cell, including cells not yet referenced.
+for i=1,#C do
+local raw=C[i]
+if type(raw)~="table" or #raw==0 then B("guard:cell-shape") end
+for j=1,#raw do
+local b=raw[j]
+if type(b)~="number" or b<0 or b>255 or b%1~=0 then B("guard:cell-byte") end
+end
+local decoded=G(i)
+if type(decoded)~="string" then B("guard:cell-decode") end
+end
+-- Reject sparse or unexpected array entries where Lua's length operator is ambiguous.
+for k in pairs(W) do
+if type(k)~="number" or k%1~=0 or k<1 or k>n then B("guard:word-index") end
+end
+for k in pairs(C) do
+if type(k)~="number" or k%1~=0 or k<1 or k>#C then B("guard:cell-index") end
+end
 end
 local sem,arg,txt
 local nsem,narg,ntxt
@@ -2013,14 +2051,10 @@ end
     ...ID
   });
 
-  // Keep decoder/parser/interpreter locals inside a private lexical scope.
-  // The exported entry point receives only the callable runtime closure.
-  // This blocks the previous append-before-`return vx_run(...)` extraction
-  // technique because read_tok/check/pc/W/C are no longer in the outer scope.
   if (factory) {
-    return `-- VXC CLOSED RUNTIME 9\nlocal __vxc_entry=(function()\n${body}return function(vxe,...)\nif vxe~=nil then E=vxe end\nlocal __vxc_run=vx_run\nreturn __vxc_run(...)\nend\nend)()\nreturn __vxc_entry\n`;
+    return `${body}return function(vxe,...)\nif vxe~=nil then E=vxe end\nreturn vx_run(...)\nend\n`;
   }
-  return `-- VXC CLOSED RUNTIME 9\nlocal __vxc_entry=(function()\n${body}return function(...)\nlocal __vxc_run=vx_run\nreturn __vxc_run(...)\nend\nend)()\nreturn __vxc_entry(...)\n`;
+  return `${body}return vx_run(...)\n`;
 }
 
 function hashText(value) {
@@ -2052,9 +2086,11 @@ export function protectWords(source, options = {}) {
 
   validate(tokens);
 
-  // `options.seed` is intentionally not used for production output.
-  // Randomization must not be reproducible from a caller-controlled seed.
-  const program = buildProgram(tokens);
+  const seed = Number.isInteger(options.seed)
+    ? options.seed >>> 0
+    : randomInt(1, 2147483646);
+
+  const program = buildProgram(tokens, seed || 1);
   const luau = emitLuau(program, options.factory === true);
 
   const canonical = significant
@@ -2063,9 +2099,9 @@ export function protectWords(source, options = {}) {
 
   return {
     format: "VXC-WORD-INSN-1",
-    version: "9.0.0",
+    version: "8.0.0",
     extension: ".luau",
-    protection: "VXC-CLOSED-RUNTIME-9",
+    protection: "VXC-WORD-INSN-8",
     transforms: {
       commentStripping: true,
       whitespaceCompaction: true,
@@ -2077,10 +2113,6 @@ export function protectWords(source, options = {}) {
       keywordPlaintext: false,
       literalSealing: true,
       instructionMac: true,
-      cryptographicRandomization: true,
-      callerSeedDisabled: true,
-      lexicalRuntimeIsolation: true,
-      controlledTamperFailure: true,
       loadstring: false
     },
     tokenCount: significant.length,
