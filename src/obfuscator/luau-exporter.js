@@ -978,18 +978,16 @@ function seal(text, index, salt) {
   return out;
 }
 
-function makeRng(seed) {
-  let state = seed >>> 0;
-  if (state === 0) state = 1;
-  return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state;
-  };
+// Stage 1: use the platform CSPRNG for every randomized decision.
+// A deterministic LCG exposes a recoverable sequence once enough output
+// values are observed. randomInt() uses Node's cryptographic random source.
+function makeRng() {
+  return () => randomInt(0, 0x100000000);
 }
 
-function buildProgram(tokens, seed) {
-  const rng = makeRng(seed);
-  const salt = (rng() % 2147483646) + 1;
+function buildProgram(tokens) {
+  const rng = makeRng();
+  const salt = randomInt(1, 2147483647);
   const words = [];
   const cells = [];
   const significant = tokens.filter((token) => token.type !== "eof");
@@ -2050,11 +2048,9 @@ export function protectWords(source, options = {}) {
 
   validate(tokens);
 
-  const seed = Number.isInteger(options.seed)
-    ? options.seed >>> 0
-    : randomInt(1, 2147483646);
-
-  const program = buildProgram(tokens, seed || 1);
+  // `options.seed` is intentionally not used for production output.
+  // Randomization must not be reproducible from a caller-controlled seed.
+  const program = buildProgram(tokens);
   const luau = emitLuau(program, options.factory === true);
 
   const canonical = significant
@@ -2063,9 +2059,9 @@ export function protectWords(source, options = {}) {
 
   return {
     format: "VXC-WORD-INSN-1",
-    version: "8.0.0",
+    version: "8.1.0",
     extension: ".luau",
-    protection: "VXC-WORD-INSN-8",
+    protection: "VXC-WORD-INSN-8.1-CRYPTO-RNG",
     transforms: {
       commentStripping: true,
       whitespaceCompaction: true,
@@ -2077,6 +2073,8 @@ export function protectWords(source, options = {}) {
       keywordPlaintext: false,
       literalSealing: true,
       instructionMac: true,
+      cryptographicRandomization: true,
+      callerSeedDisabled: true,
       loadstring: false
     },
     tokenCount: significant.length,
