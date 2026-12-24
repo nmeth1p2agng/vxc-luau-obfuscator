@@ -992,6 +992,24 @@ function mapSeal(map) {
   return x;
 }
 
+// Whole-stream chain digest. Unlike the per-word mac/seal (which only see
+// their own index, pop and arg), every step here folds the PREVIOUS step's
+// output back in. Patching, deleting or splicing any single instruction -
+// even one that keeps a perfectly valid per-word mac/seal for its slot -
+// changes the running value for every instruction after it, so the whole
+// chain has to be rebuilt by hand instead of just one word's checks.
+function chainSeed(salt) {
+  return (salt * 7 + 0x2f1b) % 4294967296;
+}
+
+function chainStep(chain, pop, arg, index, salt) {
+  let x = (chain + salt + index * 193 + pop * 131 + arg * 71 + 11) % 4294967296;
+  x = (x * 33 + 101) % 4294967296;
+  x = (x * 33 + pop + 7) % 4294967296;
+  x = (x * 33 + arg + 13) % 4294967296;
+  return x;
+}
+
 function seal(text, index, salt) {
   const bytes = Buffer.from(text, "utf8");
   let key = u32(salt * index + 2654435769);
@@ -1055,10 +1073,13 @@ function buildProgram(tokens, seed) {
     map[pop] = semantic;
   }
 
+  let chain = chainSeed(salt);
   const packed = words.map((word, index) => {
     const pop = popBySemantic.get(word.semantic);
+    chain = chainStep(chain, pop, word.arg, index, salt);
     return packWord(pop, word.arg, index, salt);
   });
+  const chainCheck = chain;
 
   for (let index = 0; index < packed.length; index++) {
     const word = packed[index];
@@ -1083,7 +1104,7 @@ function buildProgram(tokens, seed) {
 
   return {
     salt, header, cells, words: packed, map,
-    wordChecks, cellChecks, opcodeCheck
+    wordChecks, cellChecks, opcodeCheck, chainCheck
   };
 }
 
@@ -1164,9 +1185,11 @@ local M={@@MAP@@}
 local R={@@WORDCHECKS@@}
 local D={@@CELLCHECKS@@}
 local MH=@@MAPCHECK@@
+local CH=@@CHAINCHECK@@
 local NONE=@@ARGNONE@@
 local cache={}
 local pc=1
+local K=(Z*7+0x2f1b)%4294967296
 local function B(m)
 error("vxc:"..m.."@"..tostring(pc),0)
 end
@@ -1219,6 +1242,10 @@ mapSum=(mapSum+k*31+v*17)%4294967296
 end
 if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
 -- Validate every instruction word, not only the next word being executed.
+-- Also fold a whole-stream chain digest: it only matches if every word is
+-- present, in its original order, with its original content - a single
+-- edited/removed/reordered word desyncs the chain for the rest of the run.
+local chain=K
 for i=1,n do
 local w=W[i]
 if type(w)~="number" or w<0 or w%1~=0 then B("guard:word-type") end
@@ -1235,7 +1262,12 @@ local secondary=(Z+(i-1)*65599+pop*257+a*17)%4294967296
 secondary=(secondary*33+17)%4294967296
 secondary=(secondary*33+(i-1)+29)%4294967296
 if R[i]~=secondary then B("guard:word-seal") end
+chain=(chain+Z+(i-1)*193+pop*131+a*71+11)%4294967296
+chain=(chain*33+101)%4294967296
+chain=(chain*33+pop+7)%4294967296
+chain=(chain*33+a+13)%4294967296
 end
+if chain~=CH then B("guard:chain") end
 -- Validate every sealed payload cell, including cells not yet referenced.
 for i=1,#C do
 local raw=C[i]
@@ -1269,7 +1301,10 @@ local parse_name,parse_funcbody,parse_prefix,apply_suffix
 local parse_args,parse_table,parse_ifexp,parse_atom
 local SELF=string.char(115,101,108,102)
 read_tok=function()
-if pc>#W then return @@EOF@@,NONE,nil end
+if pc>#W then
+if K~=CH then B("chain-runtime") end
+return @@EOF@@,NONE,nil
+end
 local w=W[pc]
 local mac=w%32768
 local t=(w-mac)/32768
@@ -1281,6 +1316,10 @@ x=(x*33+7)%32768
 if x~=mac then B("mac") end
 local s=M[pop]
 if s==nil then B("op") end
+K=(K+Z+idx*193+pop*131+a*71+11)%4294967296
+K=(K*33+101)%4294967296
+K=(K*33+pop+7)%4294967296
+K=(K*33+a+13)%4294967296
 pc=pc+1
 local text=nil
 if a~=NONE then text=G(a) end
@@ -2076,6 +2115,7 @@ end
 local function vx_run(...)
 check()
 pc=1
+K=(Z*7+0x2f1b)%4294967296
 loop_depth=0
 vararg_ok=true
 depth=0
@@ -2104,6 +2144,7 @@ end
     WORDCHECKS: wordChecks,
     CELLCHECKS: cellChecks,
     MAPCHECK: program.opcodeCheck,
+    CHAINCHECK: program.chainCheck,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
     ...ID
@@ -2157,9 +2198,9 @@ export function protectWords(source, options = {}) {
 
   return {
     format: "VXC-WORD-INSN-1",
-    version: "9.0.0",
+    version: "9.1.0",
     extension: ".luau",
-    protection: "VXC-WORD-INSN-9-MULTI-LAYER",
+    protection: "VXC-WORD-INSN-9-MULTI-LAYER+CHAIN",
     guardLayers: [
       "instruction-mac",
       "instruction-secondary-seal",
@@ -2167,7 +2208,8 @@ export function protectWords(source, options = {}) {
       "opcode-map-integrity",
       "manifest-cardinality",
       "dense-array-validation",
-      "pre-parse-validation"
+      "pre-parse-validation",
+      "instruction-chain-digest"
     ],
     transforms: {
       commentStripping: true,
@@ -2184,6 +2226,7 @@ export function protectWords(source, options = {}) {
       payloadCellSeal: true,
       opcodeMapIntegrity: true,
       manifestValidation: true,
+      instructionChainDigest: true,
       loadstring: false
     },
     tokenCount: significant.length,
