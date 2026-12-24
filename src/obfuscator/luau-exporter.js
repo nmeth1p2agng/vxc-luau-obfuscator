@@ -1083,7 +1083,40 @@ function emitLuau(program, factory) {
     .join(",");
 
   const template = `-- VXC-WORD-INSN-8
-local E=_G
+local E
+do
+local list={}
+local function add(t)
+if type(t)=="table" then list[#list+1]=t end
+end
+pcall(function()
+if type(getgenv)=="function" then add(getgenv()) end
+end)
+pcall(function()
+if type(getfenv)=="function" then add(getfenv(0)) end
+end)
+pcall(function()
+if type(getfenv)=="function" then add(getfenv(1)) end
+end)
+pcall(function()
+if type(getfenv)=="function" then add(getfenv()) end
+end)
+pcall(function()
+if type(_ENV)=="table" then add(_ENV) end
+end)
+add(_G)
+E=list[1] or _G
+for i=1,#list do
+local t=list[i]
+if t.game~=nil or t.Game~=nil then
+E=t
+break
+end
+end
+if E.game==nil and type(_G)=="table" and _G.game~=nil then
+E=_G
+end
+end
 local Z=@@SALT@@
 local H=@@HDR@@
 local C={
