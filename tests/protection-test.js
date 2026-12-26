@@ -106,6 +106,25 @@ test("normalizeProtection rejects invalid input", () => {
   assert.throws(() => normalizeProtection("yes"), /Invalid protection configuration/);
 });
 
+test("encrypted payload decoder uses exact 32-bit LCG arithmetic", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.ok(result.source.includes("local function _next32(_s)"));
+  assert.ok(result.source.includes("_ks=_next32(_ks)"));
+  assert.equal(result.source.includes("_ks=(_ks*1664525+1013904223)%4294967296"), false);
+
+  const luaCompatibleNext = (state) => {
+    const lo = state % 65536;
+    const hi = Math.floor(state / 65536);
+    const low = lo * 1664525 + 1013904223;
+    const carry = Math.floor(low / 65536);
+    const high = (hi * 1664525 + carry) % 65536;
+    return high * 65536 + (low % 65536);
+  };
+  for (const state of [1, 0xffffffff, 0x12345678, 0x80000000, 0x7fffffff]) {
+    assert.equal(luaCompatibleNext(state), (Math.imul(state, 1664525) + 1013904223) >>> 0);
+  }
+});
+
 test("payload blob round-trips through the decoder", () => {
   const result = exportLuau(SAMPLE, { protection: { preset: "standard", watermark: "build-7" } });
   const decoded = decodeShieldSource(result.source);
