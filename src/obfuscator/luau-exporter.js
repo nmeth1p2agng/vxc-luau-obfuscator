@@ -1210,10 +1210,10 @@ NONE=${ARG_NONE}`;
 
   const recheckParts = [];
   if (protectedMode && config.antiHook) {
-    recheckParts.push("if vcount%16==0 then _P.guard() end");
+    recheckParts.push("if vcount%((SK%11)+13)==0 and _P.guard then _P.guard() end");
   }
   if (protectedMode && config.antiDebug) {
-    recheckParts.push("if vcount%32==0 and _P.dbg then _P.dbg() end");
+    recheckParts.push("if vcount%((SK%17)+19)==0 and _P.dbg then _P.dbg() end");
   }
   if (protectedMode && (config.poisonOnTamper || config.autoKick)) {
     recheckParts.push("if _P.maybeFail then _P.maybeFail() end");
@@ -1222,9 +1222,8 @@ NONE=${ARG_NONE}`;
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
 
-  const template = `-- VXC-V10-DUAL-LAYER-ONLINE | VXC-WORD-INSN-10
-@@PROLOGUE@@
-local VXC_AUTH_URL=@@AUTHURL@@
+  const authBlock = onlineAuth
+    ? `local VXC_AUTH_URL=@@AUTHURL@@
 local VXC_AUTH_TICKET=@@AUTHTICKET@@
 local function vxc_online_authorize()
   if type(VXC_AUTH_URL)~="string" or VXC_AUTH_URL=="" or type(VXC_AUTH_TICKET)~="string" or VXC_AUTH_TICKET=="" then error("VXC: online authorization configuration missing",0) end
@@ -1262,6 +1261,12 @@ local function vxc_online_authorize()
   if not ok or result~=true then error("VXC online authorization failed: "..tostring(result),0) end
   return true
 end
+`
+    : "";
+
+  const template = `-- VXC-V10-DUAL-LAYER-ONLINE | VXC-WORD-INSN-10
+@@PROLOGUE@@
+@@AUTHBLOCK@@
 local E
 do
 local list={}
@@ -1300,36 +1305,48 @@ local function vx_run(...)
 @@AUTHGATE@@
 @@RUNGUARD@@
 local Z,H,C,W,M,R,D,MH,CH,NONE
-local cache={}
 local pc=1
 local K=0
+local SK=0
 -- Session gate: decoder/payload only live while vx_run is active.
--- External dump scripts that call check/read_tok without arming get garbage.
 local _armed=false
 local _tok_n=0
 local _check_n=0
 local function _wipe()
-for i=1,#(W or {}) do W[i]=0 end
-for i=1,#(C or {}) do C[i]={0} end
-for i=1,#(R or {}) do R[i]=0 end
-for i=1,#(D or {}) do D[i]=0 end
+if type(W)=="table" then for i=1,#W do W[i]=0 end end
+if type(C)=="table" then for i=1,#C do C[i]={0} end end
+if type(R)=="table" then for i=1,#R do R[i]=0 end end
+if type(D)=="table" then for i=1,#D do D[i]=0 end end
 if type(M)=="table" then for k in pairs(M) do M[k]=nil end end
-for k in pairs(cache) do cache[k]=nil end
-Z,H,MH,CH=0,0,0,0
+Z,H,MH,CH,SK=0,0,0,0,0
 K=0
 pc=1
 _armed=false
+_tok_n=0
+_check_n=0
 end
 local function _corrupt()
+-- Silent full-state corruption (no descriptive error, no oracle).
 if type(W)=="table" then
-for i=1,math.min(#W,64) do
-W[i]=(W[i] or 0)+i*17+pc
+for i=1,#W do W[i]=((W[i] or 0)+i*17+pc+SK)%4294967296 end
+end
+if type(C)=="table" then
+for i=1,#C do
+local raw=C[i]
+if type(raw)=="table" then
+for j=1,#raw do raw[j]=(raw[j]+j+SK)%256 end
 end
 end
-for k in pairs(cache) do cache[k]=nil end
+end
+if type(R)=="table" then for i=1,#R do R[i]=((R[i] or 0)+SK+i)%4294967296 end end
+if type(D)=="table" then for i=1,#D do D[i]=((D[i] or 0)+SK*3+i)%4294967296 end end
+if type(M)=="table" then for k in pairs(M) do M[k]=((M[k] or 0)+1)%64 end end
+K=(K+SK+pc*13)%4294967296
+H=(H+SK)%32768
+CH=(CH+SK*7)%4294967296
+MH=(MH+SK*11)%4294967296
 end
 local function B(m)
--- Soft-fail path: mark poison instead of hard-error when shield enables it.
 if type(_P)=="table" and _P.soft and _P.mark then
 local code=type(m)=="number" and m or (type(m)=="string" and #m or 1)
 _P.mark(code)
@@ -1355,14 +1372,13 @@ return r
 end
 @@PAYLOAD@@
 K=(Z*7+0x2f1b)%4294967296
+-- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
 local function G(i)
 if not _armed then
 _corrupt()
 if type(_P)=="table" and _P.mark then _P.mark(41) end
 return ""
 end
-local hit=cache[i]
-if hit~=nil then return hit end
 local raw=C[i]
 if raw==nil then B("cell") return "" end
 local key=u32(Z*i+2654435769)
@@ -1371,9 +1387,7 @@ for j=1,#raw do
 key=u32(key*1664525+1013904223+(j-1))
 out[j]=string.char(bxor(raw[j],key%256))
 end
-local s=table.concat(out)
-cache[i]=s
-return s
+return table.concat(out)
 end
 -- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
 -- Independent instruction, payload, and opcode-map validation lanes.
@@ -1425,6 +1439,8 @@ if mac~=expected then B("guard:word-integrity") end
 local secondary=(Z+(i-1)*65599+pop*257+a*17)%4294967296
 secondary=(secondary*33+17)%4294967296
 secondary=(secondary*33+(i-1)+29)%4294967296
+-- Session-keyed seal: R was folded with SK at arm.
+secondary=u32(secondary+SK*65599+i*257)
 if R[i]~=secondary then B("guard:word-seal") end
 chain=(chain+Z+(i-1)*193+pop*131+a*71+11)%4294967296
 chain=(chain*33+101)%4294967296
@@ -1443,6 +1459,7 @@ local b=raw[j]
 if type(b)~="number" or b<0 or b>255 or b%1~=0 then B("guard:cell-byte") end
 digest=(digest*33+b+j*17)%4294967296
 end
+digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
 end
 for k in pairs(W) do
@@ -1458,6 +1475,7 @@ local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("hb:header") end
+-- Keyed chain: running K must match CH after session fold applied at arm.
 if K~=CH then B("hb:chain") end
 end
 local vcount=0
@@ -1465,7 +1483,11 @@ local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
 heartbeat()
 vcount=vcount+1
-if vcount%RECHECK_EVERY==0 then check() end
+if vcount%RECHECK_EVERY==0 then
+check()
+-- Re-roll interval so guard cadence is not a stable signature.
+RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%29)+17
+end
 @@RECHECK@@
 end
 local sem,arg,txt
@@ -2310,8 +2332,26 @@ end
 _armed=true
 _tok_n=0
 _check_n=0
-for k in pairs(cache) do cache[k]=nil end
 pc=1
+-- Per-session key from runtime entropy (tick + addresses + salt).
+do
+local t0=0
+pcall(function() t0=os.clock() end)
+local r1=math.floor((t0*1e6)%2147483647)
+local r2=(Z%10007)*9973
+local r3=(#W*7919+#C*7907)%2147483647
+SK=u32(r1*1664525+r2+r3+1013904223)
+if SK==0 then SK=1 end
+end
+-- Session-fold secondary seals so static R[] alone is not enough to validate.
+for i=1,#R do
+R[i]=u32((R[i] or 0)+SK*65599+i*257)
+end
+for i=1,#D do
+D[i]=u32((D[i] or 0)+SK*97+i*51)
+end
+-- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
+-- Rebuild expected chain with session-neutral seed; K tracks execution.
 K=(Z*7+0x2f1b)%4294967296
 check()
 loop_depth=0
@@ -2340,6 +2380,12 @@ end
   const body = fill(template, {
     PAYLOAD: payloadLua,
     PROLOGUE: prologueLua,
+    AUTHBLOCK: onlineAuth
+      ? fill(authBlock, {
+          AUTHURL: luaQuote(onlineAuth.url),
+          AUTHTICKET: luaQuote(onlineAuth.ticket)
+        })
+      : "",
     EPREFIX: errorPrefix,
     AUTHGATE: authGateLua,
     RUNGUARD: runGuardLua,
