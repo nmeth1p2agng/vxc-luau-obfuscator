@@ -75,6 +75,23 @@ test("exported Luau is a single line in every mode", () => {
   }
 });
 
+
+test("runtime guard uses private snapshots, portable debug checks and keyed session integrity", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  const source = result.source;
+  assert.equal(/\\b_P\\b/.test(source), false);
+  assert.equal(source.includes("getinfo"), false);
+  assert.ok(source.includes("gethook"));
+  assert.ok(source.includes("getconstants"));
+  assert.ok(source.includes("getproto"));
+  assert.ok(source.includes("_vxc_corrupt=_corrupt"));
+  assert.ok(source.includes("os.time()"));
+  assert.ok(source.includes("os.clock()"));
+  assert.ok(source.includes("math.random()"));
+  assert.ok(source.includes("keyedStep"));
+  assert.ok(source.includes("keyedSeed(SK,"));
+});
+
 test("normalizeProtection rejects invalid input", () => {
   assert.throws(() => normalizeProtection({ preset: "nope" }), /Unknown protection preset/);
   assert.throws(() => normalizeProtection({ lockPlace: ["1"] }), /non-negative integer/);
