@@ -37,3 +37,22 @@ test("exporter rejects unsafe authorization URL", () => {
     onlineAuth: { url: "http://example.com/api/authorize", ticket: issued.ticket }
   }), /HTTPS/);
 });
+
+test("V10 runtime keeps parser failures hard until the AST is complete", () => {
+  const source = `local playerGui = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "test"
+screenGui.Parent = playerGui
+local frame = Instance.new("Frame")
+frame.Name = "Frame"
+frame.Size = UDim2.new(0, 200, 0, 100)
+frame.Position = UDim2.new(0.5, -100, 0.5, -50)
+frame.BackgroundColor3 = Color3.fromRGB(240, 244, 248)
+frame.BorderSizePixel = 0
+frame.Parent = screenGui`;
+  const result = exporter.exportLuau(source);
+  assert.equal(result.version, "10.0.0");
+  assert.match(result.source, /_vxc_parsing=true/);
+  assert.match(result.source, /ast-root/);
+  assert.ok(result.instructionCount > 0);
+});
