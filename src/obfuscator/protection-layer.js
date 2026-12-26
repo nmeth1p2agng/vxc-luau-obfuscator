@@ -473,17 +473,6 @@ end`);
   if (config.antiDebug) {
     // --- Debug surface ---
     parts.push(`local function _dbg()
-local function _has(name)
-local ok,v=pcall(function() return rawget(_G,name) end)
-if ok and type(v)=="function" then return true end
-ok,v=pcall(function()
-if type(getfenv)=="function" then
-local e=getfenv(0)
-return e and e[name]
-end
-end)
-return ok and type(v)=="function"
-end
 local _d
 do
 local ok,v=pcall(function() return rawget(_G,"debug") end)
@@ -502,11 +491,8 @@ local ok2,tb=pcall(_d.traceback)
 if ok2 and type(tb)=="string" and #tb>4000 then _fail(29) end
 end
 end
-if _has("hookfunction") or _has("replaceclosure") or _has("hookmetamethod") then _fail(24) end
-if _has("getgenv") or _has("getrenv") or _has("getsenv") then _fail(25) end
-if _has("getrawmetatable") or _has("setreadonly") or _has("make_writeable") then _fail(26) end
-if _has("newcclosure") or _has("checkcaller") or _has("islclosure") or _has("iscclosure") then _fail(27) end
-if _has("getinfo") or _has("getconstants") or _has("getproto") then _fail(28) end
+-- Executor environment helpers are not proof of debugging or tampering.
+-- In particular, getgenv/getrenv are also used by the VM environment resolver.
 end
 _P.dbg=_dbg`);
 
@@ -522,8 +508,9 @@ pcall(function() t1=os.clock() end)
 local dt=t1-t0
 if dt~=dt then _fail(51) end
 if dt<0 then _fail(52) end
--- ~0.08s is generous; only extreme slowdown (active stepping) trips this.
-if dt>0.12 then _fail(53) end
+-- Keep a wide margin for slower phones and variable client load.
+-- Timing alone is weak evidence, so only an extreme stall is treated as suspicious.
+if dt>1.5 then _fail(53) end
 if x~=(25000*25001)/2 then _fail(54) end
 end
 _P.timing=_timing`);
@@ -579,25 +566,8 @@ _P.guidcheck=_guidcheck`);
     parts.push(`local function _envlog()
 -- print/warn identity (also covered by guard when antiHook on)
 if type(print)~="function" or type(warn)~="function" then _fail(81) end
--- common spy / logger globals used by dump tooling
-local suspects={"rconsoleprint","rconsoleinfo","rconsolewarn","rconsoleerr",
-"rconsolename","rconsoleclear","consoleprint","consolename",
-"log","logger","Log","Logger","spy","Spy","remoteSpy","RemoteSpy",
-"hookmetamethod","hookfunction","setclipboard","toclipboard",
-"writefile","appendfile","makefolder","isfile","listfiles",
-"Drawing","getgc","getupvalues","getconstants"}
-for i=1,#suspects do
-local name=suspects[i]
-local ok,v=pcall(function() return rawget(_G,name) end)
-if ok and v~=nil then _fail(82) end
-ok,v=pcall(function()
-if type(getfenv)=="function" then
-local e=getfenv(0)
-return e and e[name]
-end
-end)
-if ok and v~=nil then _fail(83) end
-end
+-- Do not classify ordinary executor APIs (filesystem, clipboard, console,
+-- environment access) as tampering. Their presence varies by executor/version.
 -- LogService sink (best-effort; absence is fine)
 pcall(function()
 local g=game
