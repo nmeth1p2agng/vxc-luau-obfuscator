@@ -507,13 +507,10 @@ if type(_d.gethook)=="function" then
 local okh,h=pcall(_d.gethook)
 if okh and h~=nil then _fail(21) end
 end
--- Executor-specific inspection APIs. getupvalue alone is part of standard
--- Lua 5.1's debug library, so only treat it as executor evidence alongside
--- executor-only constants/proto APIs.
-local _execInspect=type(_d.getconstants)=="function" or type(_d.getproto)=="function"
-if _execInspect then _fail(22) end
-if _execInspect and type(_d.getupvalue)=="function" then _fail(24) end
--- Deliberately do not inspect debug.getinfo/getlocal/setlocal.
+-- Inspection APIs may exist in legitimate executor environments.
+-- Their presence alone is not evidence of tampering and must not poison
+-- the VM payload. Keep only active-hook detection above.
+-- Deliberately do not inspect getconstants/getproto/getupvalue/getinfo/getlocal.
 end
 -- Executor environment helpers are not proof of debugging or tampering.
 -- In particular, getgenv/getrenv are also used by the VM environment resolver.
