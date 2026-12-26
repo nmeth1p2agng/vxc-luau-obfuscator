@@ -1286,7 +1286,7 @@ local _vxc_corrupt`;
     ) {
       guardCalls.push("if _vxc_lock then _vxc_lock(E and E.game) end");
     }
-    if (config.poisonOnTamper || config.autoKick) {
+    if (config.autoKick) {
       guardCalls.push("if _vxc_maybeFail then _vxc_maybeFail() end");
     }
   }
@@ -1304,7 +1304,7 @@ local _vxc_corrupt`;
     recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
     recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
   }
-  if (protectedMode && (config.poisonOnTamper || config.autoKick)) {
+  if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (offlineV2) {
