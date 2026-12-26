@@ -502,14 +502,9 @@ if ok then _d=v end
 end
 end
 if type(_d)=="table" then
--- A hook is suspicious only when one is actually installed.
-if type(_d.gethook)=="function" then
-local okh,h=pcall(_d.gethook)
-if okh and h~=nil then _fail(21) end
-end
--- Inspection APIs may exist in legitimate executor environments.
--- Their presence alone is not evidence of tampering and must not poison
--- the VM payload. Keep only active-hook detection above.
+-- Executor-managed debug hooks are not reliable tamper indicators.
+-- Do not fail merely because gethook reports an installed hook.
+-- Inspection API presence is also not proof of tampering.
 -- Deliberately do not inspect getconstants/getproto/getupvalue/getinfo/getlocal.
 end
 -- Executor environment helpers are not proof of debugging or tampering.
@@ -529,9 +524,7 @@ pcall(function() t1=os.clock() end)
 local dt=t1-t0
 if dt~=dt then _fail(51) end
 if dt<0 then _fail(52) end
--- Keep a wide margin for slower phones and variable client load.
--- Timing alone is weak evidence, so only an extreme stall is treated as suspicious.
-if dt>1.5 then _fail(53) end
+-- Scheduler stalls vary by device and executor; timing alone must not stop execution.
 if x~=(25000*25001)/2 then _fail(54) end
 end
 _vxc_timing=_timing`);
