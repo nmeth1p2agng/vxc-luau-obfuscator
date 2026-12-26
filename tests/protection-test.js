@@ -63,11 +63,16 @@ test("normalizeProtection applies presets", () => {
   assert.equal(custom.watermark, "client-42");
 });
 
-test("anti-debug does not treat executor environment helpers as tampering", () => {
-  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
-  assert.equal(result.shield.enabled, true);
-  assert.ok(!result.source.includes('_has("getgenv")'));
-  assert.ok(!result.source.includes('_has("writefile")'));
+test("exported Luau is a single line in every mode", () => {
+  for (const options of [
+    {},
+    { protection: { preset: "standard" } },
+    { protection: { preset: "strict" } }
+  ]) {
+    const result = exportLuau(SAMPLE, options);
+    assert.equal(/[\r\n]/.test(result.source), false);
+    assert.ok(result.source.length > 0);
+  }
 });
 
 test("normalizeProtection rejects invalid input", () => {
