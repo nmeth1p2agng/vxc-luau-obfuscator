@@ -81,7 +81,7 @@ test("runtime guard uses private snapshots, portable debug checks and keyed sess
   const source = result.source;
   assert.equal(/\\b_P\\b/.test(source), false);
   assert.equal(source.includes("getinfo"), false);
-  assert.ok(source.includes("gethook"));
+  assert.equal(source.includes("gethook"), false);
   assert.equal(source.includes("getconstants"), false);
   assert.equal(source.includes("getproto"), false);
   assert.ok(source.includes("_vxc_corrupt=_corrupt"));
