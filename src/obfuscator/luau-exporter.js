@@ -2628,7 +2628,7 @@ _vxc_debugTask.wait(0.1)
 end
 _vxc_debugRunning=false
 end)
-_vxc_debugTask.wait(3)
+_vxc_debugTask.wait(0.5)
 _vxc_debugRunning=false
 end`;
   const compileSource = `${debugDiagnosticsSource}\n${source}`;
