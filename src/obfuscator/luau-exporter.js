@@ -1429,8 +1429,12 @@ CH=(CH+SK*7)%4294967296
 MH=(MH+SK*11)%4294967296
 end
 _vxc_corrupt=_corrupt
+-- Parser errors must always stop parsing. Soft-fail is only valid after a
+-- complete AST exists; otherwise parse_atom/parse_stat can return nil and
+-- later code crashes while indexing node.k.
+local _vxc_parsing=false
 local function B(m)
-if _vxc_soft and _vxc_mark then
+if not _vxc_parsing and _vxc_soft and _vxc_mark then
 local code=type(m)=="number" and m or (type(m)=="string" and #m or 1)
 _vxc_mark(code)
 _corrupt()
@@ -2477,8 +2481,11 @@ map={},
 va=P(...),
 va_flag=true
 }
+_vxc_parsing=true
 local ast=parse_block({@@EOF@@})
 if sem~=@@EOF@@ then B("tail") end
+_vxc_parsing=false
+if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
 check()
 local sig=eval_block(ast,root)
 -- One-shot payload: destroy instruction/string tables after the run so a
