@@ -100,3 +100,25 @@ test("V10 compiles bounded startup diagnostics into the same obfuscated VM paylo
   assert.ok(result.instructionCount > 100);
   assert.match(source, /local function vx_run/);
 });
+
+
+test("soft guard does not impose an arbitrary eight-check lifetime limit", () => {
+  const result = exporter.exportLuau(`local x=1
+return x`, { protection: { preset: "standard" } });
+  assert.equal(result.source.includes("guard:check-flood"), false);
+  assert.equal(result.source.includes("if _check_n>8 then"), false);
+});
+
+test("timing stalls and executor debug hooks are not standalone failure conditions", () => {
+  const result = exporter.exportLuau("return 1", { protection: { preset: "standard" } });
+  assert.equal(result.source.includes("gethook"), false);
+  assert.equal(result.source.includes("dt>1.5"), false);
+  assert.ok(result.source.includes("if dt<0 then _fail(52) end"));
+});
+
+test("offline V2 periodic failure propagates to VM block execution", () => {
+  const result = exporter.exportLuau(`local x=1
+return x`, { v2: true });
+  assert.ok(result.source.includes("_vxc_v2_failed=true"));
+  assert.ok(result.source.includes("{SRT,{n=0}}"));
+});
