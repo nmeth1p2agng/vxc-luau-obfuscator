@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vercel dev",
-    "test": "node --test tests/protection-test.js tests/V10.js tests/V2-offline.js",
+    "test": "node --test tests/protection-test.js tests/V10.js tests/V2.js",
     "test:v10": "node --test tests/V10.js",
     "test:shield": "node --test tests/protection-test.js"
   },
