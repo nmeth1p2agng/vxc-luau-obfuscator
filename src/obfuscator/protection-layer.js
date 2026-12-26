@@ -9,13 +9,14 @@ import { createHash } from "node:crypto";
  *      per-build key and encoded with a per-build permuted base64 alphabet)
  *   2. runtime builtin attestation (snapshot of the functions the VM relies
  *      on; any replacement mid-run is detected)
- *   3. optional anti-debug hook detection
+ *   3. optional anti-debug / exploit-surface detection
  *   4. optional PlaceId / UserId locks and game requirement
  *   5. per-build runtime identifier randomization and comment stripping
  *   6. optional watermark binding for leak tracing
+ *   7. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.0.0";
+export const SHIELD_VERSION = "1.1.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -23,21 +24,27 @@ const PRESETS = Object.freeze({
     antiHook: true,
     antiDebug: false,
     randomizeNames: false,
-    requireGame: false
+    requireGame: false,
+    autoKick: false,
+    poisonOnTamper: false
   }),
   standard: Object.freeze({
     encryptTables: true,
     antiHook: true,
     antiDebug: false,
     randomizeNames: true,
-    requireGame: false
+    requireGame: false,
+    autoKick: true,
+    poisonOnTamper: true
   }),
   strict: Object.freeze({
     encryptTables: true,
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
-    requireGame: true
+    requireGame: true,
+    autoKick: true,
+    poisonOnTamper: true
   })
 });
 
@@ -55,7 +62,8 @@ const RENAME_CANDIDATES = Object.freeze([
   "vcount", "RECHECK_EVERY", "loop_depth", "vararg_ok", "VXC_AUTH_URL",
   "VXC_AUTH_TICKET", "cache", "bxor", "u32", "SRT", "SBR", "SCT", "SELF", "NONE",
   "PREC", "MH", "CH", "Z", "H", "C", "W", "M", "R", "D", "E", "K", "B", "G", "P",
-  "U", "pc", "sem", "arg", "txt", "nsem", "narg", "ntxt"
+  "U", "pc", "sem", "arg", "txt", "nsem", "narg", "ntxt",
+  "mark", "maybeFail", "forceKick", "_poison", "_preason", "_pticks"
 ]);
 
 function toIntList(value, name) {
@@ -117,6 +125,14 @@ export function normalizeProtection(input) {
     key = raw.key;
   }
 
+  let kickMessage = "Client integrity";
+  if (raw.kickMessage !== undefined && raw.kickMessage !== null) {
+    if (typeof raw.kickMessage !== "string" || raw.kickMessage.length > 128) {
+      throw new TypeError("Protection kickMessage must be a string of at most 128 characters.");
+    }
+    kickMessage = raw.kickMessage;
+  }
+
   return {
     enabled: true,
     preset: presetName,
@@ -125,10 +141,13 @@ export function normalizeProtection(input) {
     antiDebug: pick("antiDebug"),
     randomizeNames: pick("randomizeNames"),
     requireGame: pick("requireGame"),
+    autoKick: pick("autoKick"),
+    poisonOnTamper: pick("poisonOnTamper"),
     lockPlace: toIntList(raw.lockPlace, "lockPlace"),
     lockUser: toIntList(raw.lockUser, "lockUser"),
     watermark,
-    key
+    key,
+    kickMessage
   };
 }
 
@@ -352,17 +371,75 @@ NONE=${argNone}
 end`;
 }
 
+function luaStringLiteral(value) {
+  return (
+    '"' +
+    String(value)
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n") +
+    '"'
+  );
+}
+
 export function buildPrologueLua(config, errorPrefix) {
   if (!config.enabled) return "";
 
   const placeList = config.lockPlace.join(",");
   const userList = config.lockUser.join(",");
+  const poison = Boolean(config.poisonOnTamper);
+  const autoKick = Boolean(config.autoKick);
+  const kickMsg = luaStringLiteral(config.kickMessage || "Client integrity");
 
   const parts = [];
   parts.push(`local _P={}`);
   parts.push(`do`);
   parts.push(`local _pfx="${errorPrefix}"`);
-  parts.push(`local function _fail(_c) error(_pfx.._c,0) end`);
+
+  // Shared tamper state: soft-fail (poison) then delayed kick to resist delta debugging.
+  parts.push(`local _poison=false`);
+  parts.push(`local _preason=0`);
+  parts.push(`local _pticks=0`);
+  parts.push(`local function _forceKick()
+pcall(function()
+local _g=game
+if _g==nil then return end
+local _ok,_pl=pcall(function() return _g:GetService("Players") end)
+if not _ok or _pl==nil then return end
+local _lp=_pl.LocalPlayer
+if _lp then _lp:Kick(${kickMsg}) end
+end)
+error(_pfx.."k",0)
+end`);
+  parts.push(`local function _mark(_c)
+_poison=true
+_preason=type(_c)=="number" and _c or 1
+end`);
+  parts.push(`local function _maybeFail()
+if not _poison then return end
+_pticks=_pticks+1
+if ${autoKick ? "true" : "false"} then
+if _pticks>3 and (_pticks>12 or math.random()<0.3) then _forceKick() end
+else
+if _pticks>2 then error(_pfx.."t"..tostring(_preason),0) end
+end
+end`);
+  parts.push(`_P.mark=_mark`);
+  parts.push(`_P.maybeFail=_maybeFail`);
+  parts.push(`_P.forceKick=_forceKick`);
+  parts.push(`_P.isPoisoned=function() return _poison end`);
+  parts.push(`_P.soft=${poison ? "true" : "false"}`);
+
+  // Hard vs soft fail helper used by the rest of the prologue.
+  if (poison) {
+    parts.push(`local function _fail(_c)
+_mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
+_maybeFail()
+end`);
+  } else {
+    parts.push(`local function _fail(_c) error(_pfx..tostring(_c),0) end`);
+  }
 
   if (config.antiHook) {
     parts.push(`local _s={
@@ -376,27 +453,52 @@ tunpack=(table.unpack or unpack),
 mfloor=math.floor,mabs=math.abs,mmin=math.min,mmax=math.max
 }`);
     parts.push(`local function _guard()
-if pcall~=_s.pcall or error~=_s.error or type~=_s.type or pairs~=_s.pairs or ipairs~=_s.ipairs or next~=_s.next or select~=_s.select then _fail("e1") end
-if tostring~=_s.tostring or tonumber~=_s.tonumber or setmetatable~=_s.setmetatable or getmetatable~=_s.getmetatable then _fail("e2") end
-if rawget~=_s.rawget or rawset~=_s.rawset or rawlen~=_s.rawlen or rawequal~=_s.rawequal then _fail("e3") end
-if string.char~=_s.schar or string.byte~=_s.sbyte or string.sub~=_s.ssub or string.len~=_s.slen then _fail("e4") end
-if string.find~=_s.sfind or string.gsub~=_s.sgsub or string.format~=_s.sformat then _fail("e5") end
-if table.concat~=_s.tconcat or table.insert~=_s.tinsert or table.remove~=_s.tremove or table.sort~=_s.tsort then _fail("e6") end
-if (table.unpack or unpack)~=_s.tunpack then _fail("e7") end
-if math.floor~=_s.mfloor or math.abs~=_s.mabs or math.min~=_s.mmin or math.max~=_s.mmax then _fail("e8") end
+if pcall~=_s.pcall or error~=_s.error or type~=_s.type or pairs~=_s.pairs or ipairs~=_s.ipairs or next~=_s.next or select~=_s.select then _fail(11) end
+if tostring~=_s.tostring or tonumber~=_s.tonumber or setmetatable~=_s.setmetatable or getmetatable~=_s.getmetatable then _fail(12) end
+if rawget~=_s.rawget or rawset~=_s.rawset or rawlen~=_s.rawlen or rawequal~=_s.rawequal then _fail(13) end
+if string.char~=_s.schar or string.byte~=_s.sbyte or string.sub~=_s.ssub or string.len~=_s.slen then _fail(14) end
+if string.find~=_s.sfind or string.gsub~=_s.sgsub or string.format~=_s.sformat then _fail(15) end
+if table.concat~=_s.tconcat or table.insert~=_s.tinsert or table.remove~=_s.tremove or table.sort~=_s.tsort then _fail(16) end
+if (table.unpack or unpack)~=_s.tunpack then _fail(17) end
+if math.floor~=_s.mfloor or math.abs~=_s.mabs or math.min~=_s.mmin or math.max~=_s.mmax then _fail(18) end
 end`);
     parts.push(`_P.guard=_guard`);
   }
 
   if (config.antiDebug) {
+    // Broader exploit-surface + debug API detection. Codes are numeric to
+    // avoid giving delta-debug a stable descriptive failure string.
     parts.push(`local function _dbg()
-local _d=rawget(_G,"debug")
-if _d==nil then _d=debug end
-if type(_d)=="table" then
-if type(_d.sethook)=="function" or type(_d.gethook)=="function" then _fail("d1") end
-if type(_d.getconstants)=="function" or type(_d.getproto)=="function" or type(_d.getupvalue)=="function" or type(_d.setupvalue)=="function" then _fail("d2") end
+local function _has(name)
+local ok,v=pcall(function() return rawget(_G,name) end)
+if ok and type(v)=="function" then return true end
+ok,v=pcall(function()
+if type(getfenv)=="function" then
+local e=getfenv(0)
+return e and e[name]
 end
-if type(rawget(_G,"hookfunction"))=="function" or type(rawget(_G,"replaceclosure"))=="function" or type(rawget(_G,"hookmetamethod"))=="function" then _fail("d3") end
+end)
+return ok and type(v)=="function"
+end
+local _d
+do
+local ok,v=pcall(function() return rawget(_G,"debug") end)
+if ok then _d=v end
+if _d==nil then
+ok,v=pcall(function() return debug end)
+if ok then _d=v end
+end
+end
+if type(_d)=="table" then
+if type(_d.sethook)=="function" or type(_d.gethook)=="function" then _fail(21) end
+if type(_d.getconstants)=="function" or type(_d.getproto)=="function" or type(_d.getupvalue)=="function" or type(_d.setupvalue)=="function" then _fail(22) end
+if type(_d.getinfo)=="function" or type(_d.getlocal)=="function" or type(_d.setlocal)=="function" then _fail(23) end
+end
+if _has("hookfunction") or _has("replaceclosure") or _has("hookmetamethod") then _fail(24) end
+if _has("getgenv") or _has("getrenv") or _has("getsenv") then _fail(25) end
+if _has("getrawmetatable") or _has("setreadonly") or _has("make_writeable") then _fail(26) end
+if _has("newcclosure") or _has("checkcaller") or _has("islclosure") or _has("iscclosure") then _fail(27) end
+if _has("getinfo") or _has("getconstants") or _has("getproto") then _fail(28) end
 end
 _P.dbg=_dbg`);
   }
@@ -406,26 +508,26 @@ _P.dbg=_dbg`);
     parts.push(`local _lp={${placeList}}`);
     parts.push(`local _lu={${userList}}`);
     parts.push(`local function _lock(_g)
-if ${config.requireGame ? "true" : "false"} and _g==nil then _fail("l0") end
+if ${config.requireGame ? "true" : "false"} and _g==nil then _fail(30) end
 if #_lp>0 then
-if _g==nil then _fail("l1") end
+if _g==nil then _fail(31) end
 local _ok,_pid=pcall(function() return _g.PlaceId end)
-if not _ok or _pid==nil then _fail("l2") end
+if not _ok or _pid==nil then _fail(32) end
 local _hit=false
 for i=1,#_lp do if _lp[i]==_pid then _hit=true break end end
-if not _hit then _fail("l3") end
+if not _hit then _fail(33) end
 end
 if #_lu>0 then
-if _g==nil then _fail("l4") end
+if _g==nil then _fail(34) end
 local _ok,_uid=pcall(function()
 local _pl=_g:GetService("Players")
 local _lpl=_pl and _pl.LocalPlayer
 return _lpl and _lpl.UserId
 end)
-if not _ok or _uid==nil then _fail("l5") end
+if not _ok or _uid==nil then _fail(35) end
 local _hit=false
 for i=1,#_lu do if _lu[i]==_uid then _hit=true break end end
-if not _hit then _fail("l6") end
+if not _hit then _fail(36) end
 end
 end`);
     parts.push(`_P.lock=_lock`);
