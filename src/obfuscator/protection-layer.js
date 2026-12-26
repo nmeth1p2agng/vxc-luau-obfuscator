@@ -417,8 +417,9 @@ local _vxc_corrupt`);
   // No isPoisoned() API (was an attacker oracle).
   parts.push(`local _poison=false`);
   parts.push(`local _preason=0`);
-  parts.push(`local _pticks=0`);
-  parts.push(`local function _forceKick()
+  if (autoKick) parts.push(`local _pticks=0`);
+  if (autoKick) {
+    parts.push(`local function _forceKick()
 pcall(function()
 local _g=game
 if _g==nil then return end
@@ -428,35 +429,34 @@ local _lp=_pl.LocalPlayer
 if _lp then _lp:Kick(${kickMsg}) end
 end)
 end`);
+  }
   parts.push(`local function _mark(_c)
 _poison=true
 _preason=type(_c)=="number" and _c or 1
 end`);
-  parts.push(`local function _maybeFail()
+  if (autoKick) {
+    parts.push(`local function _maybeFail()
 if not _poison then return end
 _pticks=_pticks+1
-if ${autoKick ? "true" : "false"} then
 if _pticks>5 and (_pticks>20 or math.random()<0.2) then _forceKick() end
-end
 end`);
-  parts.push(`_vxc_mark=_mark`);
-  parts.push(`_vxc_maybeFail=_maybeFail`);
-  if (autoKick) {
+    parts.push(`_vxc_maybeFail=_maybeFail`);
     parts.push(`_vxc_forceKick=_forceKick`);
   }
+  parts.push(`_vxc_mark=_mark`);
   parts.push(`_vxc_soft=${poison ? "true" : "false"}`);
 
   if (poison) {
     parts.push(`local function _fail(_c)
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
 if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
-_maybeFail()
+${autoKick ? "_maybeFail()" : ""}
 end`);
   } else {
     parts.push(`local function _fail(_c)
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
 if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
-_maybeFail()
+${autoKick ? "_maybeFail()" : ""}
 error(_pfx..tostring(_c),0)
 end`);
   }
