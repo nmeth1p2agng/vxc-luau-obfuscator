@@ -2475,6 +2475,10 @@ check()
 loop_depth=0
 vararg_ok=true
 depth=0
+-- The first token is prefetched before parse_block starts. Keep parser
+-- failures hard during this read too; otherwise a soft-fail can leave
+-- nsem=nil and the parser later reports the misleading stat@...:nil.
+_vxc_parsing=true
 nsem,narg,ntxt=read_tok()
 pull()
 local root={
@@ -2484,7 +2488,6 @@ map={},
 va=P(...),
 va_flag=true
 }
-_vxc_parsing=true
 local ast=parse_block({@@EOF@@})
 if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
