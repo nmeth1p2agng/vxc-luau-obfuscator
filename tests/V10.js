@@ -84,3 +84,20 @@ frame.Parent = screenGui`;
   assert.equal(Object.keys(decoded.payload.map).length, 63);
   assert.match(result.source, /stat@/);
 });
+
+
+test("V10 starts bounded debug diagnostics before the VM and stops after three seconds", () => {
+  const result = exporter.exportLuau("return 42");
+  const source = result.source;
+  const debugStart = source.indexOf("_vxc_debugTask.spawn(function()");
+  const debugWait = source.indexOf("_vxc_debugTask.wait(3)");
+  const vmStart = source.indexOf("local function vx_run");
+  assert.ok(debugStart >= 0, "debug task should be emitted");
+  assert.ok(debugWait > debugStart, "startup should wait for the bounded window");
+  assert.ok(vmStart > debugWait, "VM must start after startup diagnostics");
+  assert.match(source, /_vxc_debugDelay=0\.1/);
+  assert.match(source, /os\.clock\(\)-_vxc_debugStart\)<3/);
+  assert.match(source, /_vxc_debugRunning=false/);
+  assert.match(source, /\[VXC DEBUG\] Message #/);
+  assert.match(source, /\[VXC WARNING\] Warning #/);
+});
