@@ -1140,6 +1140,80 @@ function fill(template, dict) {
   return out;
 }
 
+function minifyGeneratedLuau(source) {
+  const out = [];
+  let i = 0;
+  let pendingSpace = false;
+  const push = (value) => {
+    if (pendingSpace && out.length) out.push(" ");
+    pendingSpace = false;
+    out.push(value);
+  };
+  const longBracket = (at) => {
+    if (source[at] !== "[") return null;
+    let j = at + 1;
+    while (source[j] === "=") j++;
+    if (source[j] !== "[") return null;
+    const eq = source.slice(at + 1, j);
+    const close = "]" + eq + "]";
+    const end = source.indexOf(close, j + 1);
+    if (end < 0) throw new Error("Unterminated Luau long string in generated output.");
+    let value = source.slice(j + 1, end);
+    if (value.startsWith("\r\n")) value = value.slice(2);
+    else if (value.startsWith("\n") || value.startsWith("\r")) value = value.slice(1);
+    const escaped = value
+      .replace(/\\/g, "\\\\")
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+      .replace(/\t/g, "\\t")
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, (c) => "\\" + c.charCodeAt(0).toString().padStart(3, "0"));
+    return { text: '"' + escaped + '"', end: end + close.length };
+  };
+
+  while (i < source.length) {
+    const ch = source[i];
+    if (/\s/.test(ch)) {
+      pendingSpace = true;
+      i++;
+      continue;
+    }
+    if (ch === "-" && source[i + 1] === "-") {
+      let j = i + 2;
+      const block = longBracket(j);
+      if (block) {
+        i = block.end;
+      } else {
+        const nl = source.indexOf("\n", j);
+        i = nl < 0 ? source.length : nl + 1;
+      }
+      pendingSpace = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      let j = i + 1;
+      while (j < source.length) {
+        if (source[j] === "\\") { j += 2; continue; }
+        if (source[j] === quote) { j++; break; }
+        j++;
+      }
+      push(source.slice(i, j));
+      i = j;
+      continue;
+    }
+    const bracket = longBracket(i);
+    if (bracket) {
+      push(bracket.text);
+      i = bracket.end;
+      continue;
+    }
+    push(ch);
+    i++;
+  }
+  return out.join("").trim();
+}
+
 function emitLuau(program, factory, onlineAuth, shield = null) {
   const config = shield && shield.config && shield.config.enabled ? shield.config : null;
   const protectedMode = Boolean(config);
@@ -2419,6 +2493,12 @@ end
     output = transformLua(output, { rename, stripComments: true });
   }
 
+  // All generated exports are compacted after every transform. The scanner
+  // preserves quoted strings and converts long-bracket strings safely.
+  output = minifyGeneratedLuau(output);
+  if (/[\r\n]/.test(output)) {
+    throw new Error("Generated Luau output is not single-line.");
+  }
   return output;
 }
 
