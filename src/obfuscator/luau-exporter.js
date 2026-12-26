@@ -1193,7 +1193,10 @@ NONE=${ARG_NONE}`;
   const guardCalls = [];
   if (protectedMode) {
     if (config.antiHook) guardCalls.push("if _P.guard then _P.guard() end");
-    if (config.antiDebug) guardCalls.push("if _P.dbg then _P.dbg() end");
+    if (config.antiDebug) {
+      // Full env suite at run entry: debug + timing + NaN + GUID + env-log
+      guardCalls.push("if _P.envscan then _P.envscan() elseif _P.dbg then _P.dbg() end");
+    }
     if (
       config.requireGame ||
       config.lockPlace.length > 0 ||
@@ -1201,7 +1204,6 @@ NONE=${ARG_NONE}`;
     ) {
       guardCalls.push("if _P.lock then _P.lock(E and E.game) end");
     }
-    // Always drain poison state on entry so delayed kick can fire.
     if (config.poisonOnTamper || config.autoKick) {
       guardCalls.push("if _P.maybeFail then _P.maybeFail() end");
     }
@@ -1213,7 +1215,12 @@ NONE=${ARG_NONE}`;
     recheckParts.push("if vcount%((SK%11)+13)==0 and _P.guard then _P.guard() end");
   }
   if (protectedMode && config.antiDebug) {
+    // Stagger heavy checks so they don't all run on the same tick.
     recheckParts.push("if vcount%((SK%17)+19)==0 and _P.dbg then _P.dbg() end");
+    recheckParts.push("if vcount%((SK%23)+29)==0 and _P.timing then _P.timing() end");
+    recheckParts.push("if vcount%((SK%19)+31)==0 and _P.nancheck then _P.nancheck() end");
+    recheckParts.push("if vcount%((SK%37)+41)==0 and _P.guidcheck then _P.guidcheck() end");
+    recheckParts.push("if vcount%((SK%13)+37)==0 and _P.envlog then _P.envlog() end");
   }
   if (protectedMode && (config.poisonOnTamper || config.autoKick)) {
     recheckParts.push("if _P.maybeFail then _P.maybeFail() end");
@@ -2522,7 +2529,13 @@ export function protectWords(source, options = {}) {
       shieldLayers.push("runtime-builtin-attestation");
     }
     if (shieldConfig.antiDebug) {
-      shieldLayers.push("anti-debug-hook-detection");
+      shieldLayers.push(
+        "anti-debug-hook-detection",
+        "timing-check",
+        "nan-check",
+        "guid-randomness-check",
+        "anti-env-log"
+      );
     }
     if (shieldConfig.poisonOnTamper) {
       shieldLayers.push("poisoned-state");
