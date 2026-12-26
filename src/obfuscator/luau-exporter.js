@@ -1201,12 +1201,24 @@ NONE=${ARG_NONE}`;
     ) {
       guardCalls.push("if _P.lock then _P.lock(E and E.game) end");
     }
+    // Always drain poison state on entry so delayed kick can fire.
+    if (config.poisonOnTamper || config.autoKick) {
+      guardCalls.push("if _P.maybeFail then _P.maybeFail() end");
+    }
   }
   const runGuardLua = guardCalls.join("\n");
 
-  const recheckLua = protectedMode && config.antiHook
-    ? "if vcount%16==0 then _P.guard() end"
-    : "";
+  const recheckParts = [];
+  if (protectedMode && config.antiHook) {
+    recheckParts.push("if vcount%16==0 then _P.guard() end");
+  }
+  if (protectedMode && config.antiDebug) {
+    recheckParts.push("if vcount%32==0 and _P.dbg then _P.dbg() end");
+  }
+  if (protectedMode && (config.poisonOnTamper || config.autoKick)) {
+    recheckParts.push("if _P.maybeFail then _P.maybeFail() end");
+  }
+  const recheckLua = recheckParts.join("\n");
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
 
@@ -1289,7 +1301,15 @@ local cache={}
 local pc=1
 local K=0
 local function B(m)
-error("@@EPREFIX@@"..m.."@"..tostring(pc),0)
+-- Soft-fail path: mark poison instead of hard-error when shield enables it.
+-- This breaks delta-debugging that relies on stable, immediate failure points.
+if type(_P)=="table" and _P.soft and _P.mark then
+local code=type(m)=="number" and m or (type(m)=="string" and #m or 1)
+_P.mark(code)
+if _P.maybeFail then _P.maybeFail() end
+return
+end
+error("@@EPREFIX@@"..tostring(m),0)
 end
 local function u32(n)
 return n%4294967296
@@ -2397,6 +2417,12 @@ export function protectWords(source, options = {}) {
     if (shieldConfig.antiDebug) {
       shieldLayers.push("anti-debug-hook-detection");
     }
+    if (shieldConfig.poisonOnTamper) {
+      shieldLayers.push("poisoned-state");
+    }
+    if (shieldConfig.autoKick) {
+      shieldLayers.push("auto-kick-on-tamper");
+    }
     if (shieldConfig.randomizeNames) {
       shieldLayers.push("runtime-identifier-randomization");
     }
@@ -2456,6 +2482,8 @@ export function protectWords(source, options = {}) {
       encryptedPayload: Boolean(shieldConfig.enabled && shieldConfig.encryptTables),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
+      poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
+      autoKick: Boolean(shieldConfig.enabled && shieldConfig.autoKick),
       placeLock: Boolean(shieldConfig.enabled && shieldConfig.lockPlace.length > 0),
       userLock: Boolean(shieldConfig.enabled && shieldConfig.lockUser.length > 0),
       randomizedRuntimeNames: Boolean(shieldConfig.enabled && shieldConfig.randomizeNames),
