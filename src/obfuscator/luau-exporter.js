@@ -1308,7 +1308,7 @@ local _vxc_corrupt`;
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (offlineV2) {
-    recheckParts.push("if vcount%((Z%11)+37)==0 and not _vxc_v2_check() then return end");
+    recheckParts.push("if vcount%((Z%11)+37)==0 and not _vxc_v2_check() then _vxc_v2_failed=true end");
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -1396,6 +1396,7 @@ end
 local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
+local _vxc_v2_failed=false
 local Z,H,C,W,M,R,D,MH,CH,NONE
 local pc=1
 local K=0
@@ -1508,12 +1509,6 @@ if not _armed then
 if _vxc_mark then _vxc_mark(42) end
 _wipe()
 B("guard:session")
-return
-end
-if _check_n>8 then
-if _vxc_mark then _vxc_mark(43) end
-_wipe()
-B("guard:check-flood")
 return
 end
 local n=#W
@@ -2430,8 +2425,11 @@ B("stat")
 end
 eval_block=function(block,scope)
 periodic_recheck()
+if _vxc_v2_failed then return {SRT,{n=0}} end
 for i=1,#block.s do
+if _vxc_v2_failed then return {SRT,{n=0}} end
 local sig=eval_stat(block.s[i],scope)
+if _vxc_v2_failed then return {SRT,{n=0}} end
 if sig~=nil then return sig end
 end
 return nil
