@@ -394,7 +394,9 @@ export function buildPrologueLua(config, errorPrefix) {
   const kickMsg = luaStringLiteral(config.kickMessage || "Client integrity");
 
   const parts = [];
-  parts.push(`local _P={}`);
+  parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
+local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_corrupt`);
   parts.push(`do`);
   parts.push(`local _pfx="${errorPrefix}"`);
 
@@ -426,20 +428,26 @@ if ${autoKick ? "true" : "false"} then
 if _pticks>5 and (_pticks>20 or math.random()<0.2) then _forceKick() end
 end
 end`);
-  parts.push(`_P.mark=_mark`);
-  parts.push(`_P.maybeFail=_maybeFail`);
+  parts.push(`_vxc_mark=_mark`);
+  parts.push(`_vxc_maybeFail=_maybeFail`);
   if (autoKick) {
-    parts.push(`_P.forceKick=_forceKick`);
+    parts.push(`_vxc_forceKick=_forceKick`);
   }
-  parts.push(`_P.soft=${poison ? "true" : "false"}`);
+  parts.push(`_vxc_soft=${poison ? "true" : "false"}`);
 
   if (poison) {
     parts.push(`local function _fail(_c)
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
+if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
 _maybeFail()
 end`);
   } else {
-    parts.push(`local function _fail(_c) error(_pfx..tostring(_c),0) end`);
+    parts.push(`local function _fail(_c)
+_mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
+if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
+_maybeFail()
+error(_pfx..tostring(_c),0)
+end`);
   }
 
   if (config.antiHook) {
@@ -467,7 +475,7 @@ if math.floor~=_s.mfloor or math.abs~=_s.mabs or math.min~=_s.mmin or math.max~=
 if math.random~=_s.mrandom then _fail(19) end
 if print~=_s.print or warn~=_s.warn then _fail(20) end
 end`);
-    parts.push(`_P.guard=_guard`);
+    parts.push(`_vxc_guard=_guard`);
   }
 
   if (config.antiDebug) {
@@ -483,18 +491,23 @@ if ok then _d=v end
 end
 end
 if type(_d)=="table" then
-if type(_d.sethook)=="function" or type(_d.gethook)=="function" then _fail(21) end
-if type(_d.getconstants)=="function" or type(_d.getproto)=="function" or type(_d.getupvalue)=="function" or type(_d.setupvalue)=="function" then _fail(22) end
-if type(_d.getinfo)=="function" or type(_d.getlocal)=="function" or type(_d.setlocal)=="function" then _fail(23) end
-if type(_d.traceback)=="function" then
-local ok2,tb=pcall(_d.traceback)
-if ok2 and type(tb)=="string" and #tb>4000 then _fail(29) end
+-- A hook is suspicious only when one is actually installed.
+if type(_d.gethook)=="function" then
+local okh,h=pcall(_d.gethook)
+if okh and h~=nil then _fail(21) end
 end
+-- Executor-specific inspection APIs. getupvalue alone is part of standard
+-- Lua 5.1's debug library, so only treat it as executor evidence alongside
+-- executor-only constants/proto APIs.
+local _execInspect=type(_d.getconstants)=="function" or type(_d.getproto)=="function"
+if _execInspect then _fail(22) end
+if _execInspect and type(_d.getupvalue)=="function" then _fail(24) end
+-- Deliberately do not inspect debug.getinfo/getlocal/setlocal.
 end
 -- Executor environment helpers are not proof of debugging or tampering.
 -- In particular, getgenv/getrenv are also used by the VM environment resolver.
 end
-_P.dbg=_dbg`);
+_vxc_dbg=_dbg`);
 
     // --- Timing check (debugger step-through slows tight loops) ---
     // Threshold is intentionally lenient to avoid phone false-positives.
@@ -513,7 +526,7 @@ if dt<0 then _fail(52) end
 if dt>1.5 then _fail(53) end
 if x~=(25000*25001)/2 then _fail(54) end
 end
-_P.timing=_timing`);
+_vxc_timing=_timing`);
 
     // --- NaN / IEEE integrity ---
     parts.push(`local function _nancheck()
@@ -530,7 +543,7 @@ if a~=nil and a==a then _fail(65) end
 local s=math.sqrt(-1)
 if s==s then _fail(66) end
 end
-_P.nancheck=_nancheck`);
+_vxc_nancheck=_nancheck`);
 
     // --- GUID / RNG entropy ---
     parts.push(`local function _guidcheck()
@@ -560,7 +573,7 @@ if g1==g2 then _fail(75) end
 if #g1<8 or #g2<8 then _fail(76) end
 end)
 end
-_P.guidcheck=_guidcheck`);
+_vxc_guidcheck=_guidcheck`);
 
     // --- Anti env-log / spy / remote logger ---
     parts.push(`local function _envlog()
@@ -580,7 +593,7 @@ local ts=tostring(ls)
 if type(ts)~="string" then _fail(84) end
 end)
 end
-_P.envlog=_envlog`);
+_vxc_envlog=_envlog`);
 
     // Combined env scan used by periodic recheck
     parts.push(`local function _envscan()
@@ -590,7 +603,7 @@ _nancheck()
 _guidcheck()
 _envlog()
 end
-_P.envscan=_envscan`);
+_vxc_envscan=_envscan`);
   }
 
   const hasLocks = config.lockPlace.length > 0 || config.lockUser.length > 0;
@@ -620,7 +633,7 @@ for i=1,#_lu do if _lu[i]==_uid then _hit=true break end end
 if not _hit then _fail(36) end
 end
 end`);
-    parts.push(`_P.lock=_lock`);
+    parts.push(`_vxc_lock=_lock`);
   }
 
   parts.push(`end`);
