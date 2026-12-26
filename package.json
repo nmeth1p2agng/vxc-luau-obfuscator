@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "vercel dev",
-    "test": "node --test tests/protection.test.js tests/V10.js",
-    "test:v10": "node --test tests/v10-*.test.js",
-    "test:shield": "node --test tests/protection.test.js"
+    "test": "node --test tests/protection-test.js tests/V10.js",
+    "test:v10": "node --test tests/V10.js",
+    "test:shield": "node --test tests/protection-test.js"
   },
   "engines": {
     "node": ">=20"
