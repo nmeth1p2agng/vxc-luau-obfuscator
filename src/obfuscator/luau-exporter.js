@@ -1296,6 +1296,9 @@ if E.game==nil and type(_G)=="table" and _G.game~=nil then
 E=_G
 end
 end
+local function vx_run(...)
+@@AUTHGATE@@
+@@RUNGUARD@@
 local Z,H,C,W,M,R,D,MH,CH,NONE
 local cache={}
 local pc=1
@@ -2304,9 +2307,6 @@ if sig~=nil then return sig end
 end
 return nil
 end
-local function vx_run(...)
-@@AUTHGATE@@
-@@RUNGUARD@@
 _armed=true
 _tok_n=0
 _check_n=0
@@ -2352,9 +2352,12 @@ end
     ...ID
   });
 
+  // Seal the entrypoint: VM locals live only inside vx_run. Replacing the
+  // trailing call cannot reach read_tok/check/G/W/C — those upvalues are internal.
+  // Factory mode returns a thin wrapper; non-factory self-invokes once.
   let output = factory
-    ? `${body}return function(vxe,...)\nif vxe~=nil then E=vxe end\nreturn vx_run(...)\nend\n`
-    : `${body}return vx_run(...)\n`;
+    ? `${body}\nreturn (function()\nlocal _run=vx_run\nvx_run=nil\nreturn function(vxe,...)\nif vxe~=nil then E=vxe end\nreturn _run(...)\nend\nend)()\n`
+    : `${body}\nreturn (function(...)\nlocal _run=vx_run\nvx_run=nil\nreturn _run(...)\nend)(...)\n`;
 
   if (protectedMode) {
     const rename = config.randomizeNames
