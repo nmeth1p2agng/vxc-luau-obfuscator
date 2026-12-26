@@ -292,6 +292,17 @@ local _B="${blob}"
 local _map={}
 for i=1,#_A do _map[string.byte(_A,i)]=i-1 end
 local _ks=_K1
+-- Match JavaScript Math.imul(... ) >>> 0 exactly. A direct Luau
+-- multiplication can exceed the exact-integer range of a double and
+-- silently corrupt the decrypted payload on Roblox.
+local function _next32(_s)
+local _lo=_s%65536
+local _hi=math.floor(_s/65536)
+local _low=_lo*1664525+1013904223
+local _carry=math.floor(_low/65536)
+local _high=(_hi*1664525+_carry)%65536
+return _high*65536+(_low%65536)
+end
 local _chunks={}
 local _ci=0
 local _cur={}
@@ -308,7 +319,7 @@ _bits=_bits-8
 local _d=2^_bits
 local _b=math.floor(_acc/_d)
 _acc=_acc-_b*_d
-_ks=(_ks*1664525+1013904223)%4294967296
+_ks=_next32(_ks)
 local _x=bxor(_b,_ks%256)
 _cn=_cn+1
 _cur[_cn]=string.char(_x)
