@@ -10,6 +10,11 @@ import {
   normalizeProtection,
   transformLua
 } from "./protection-layer.js";
+import {
+  buildOfflineV2RuntimeLua,
+  getOfflineV2Layers,
+  normalizeOfflineV2
+} from "../security/stage2/offline-runtime-v2.js";
 
 /**
  * VXC-WORD-INSN-9
@@ -1214,7 +1219,7 @@ function minifyGeneratedLuau(source) {
   return out.join("").trim();
 }
 
-function emitLuau(program, factory, onlineAuth, shield = null) {
+function emitLuau(program, factory, onlineAuth, shield = null, offlineV2 = null) {
   const config = shield && shield.config && shield.config.enabled ? shield.config : null;
   const protectedMode = Boolean(config);
 
@@ -1265,6 +1270,7 @@ local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_
 local _vxc_corrupt`;
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
+  const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
 
   const guardCalls = [];
   if (protectedMode) {
@@ -1300,6 +1306,9 @@ local _vxc_corrupt`;
   }
   if (protectedMode && (config.poisonOnTamper || config.autoKick)) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
+  }
+  if (offlineV2) {
+    recheckParts.push("if vcount%((Z%11)+37)==0 and not _vxc_v2_check() then return end");
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -1386,6 +1395,7 @@ end
 end
 local function vx_run(...)
 @@AUTHGATE@@
+@@V2BLOCK@@
 local Z,H,C,W,M,R,D,MH,CH,NONE
 local pc=1
 local K=0
@@ -2493,6 +2503,7 @@ if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
 if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
 check()
+@@V2POST@@
 local sig=eval_block(ast,root)
 -- One-shot payload: destroy instruction/string tables after the run so a
 -- second-pass dump (or post-run inspection) cannot re-read tokens/literals.
@@ -2513,6 +2524,8 @@ end
     EPREFIX: errorPrefix,
     AUTHGATE: authGateLua,
     RUNGUARD: runGuardLua,
+    V2BLOCK: v2RuntimeLua,
+    V2POST: offlineV2 ? "if not _vxc_v2_check() then return end" : "",
     RECHECK: recheckLua,
     MAKEHB: makeHeartbeatLua,
     ARGNONE: ARG_NONE,
@@ -2594,6 +2607,10 @@ export function protectWords(source, options = {}) {
 
   const onlineAuth = validateOnlineAuth(options.onlineAuth);
   const shieldConfig = normalizeProtection(options.protection);
+  const offlineV2 = normalizeOfflineV2(options.v2);
+  if (offlineV2 && onlineAuth) {
+    throw new TypeError("VXC Protection V2 is offline and cannot use onlineAuth.");
+  }
 
   const tokens = tokenize(source);
   const significant = tokens.filter((token) => token.type !== "eof");
@@ -2640,7 +2657,8 @@ export function protectWords(source, options = {}) {
     program,
     options.factory === true,
     onlineAuth,
-    shield
+    shield,
+    offlineV2
   );
 
   const shieldLayers = [];
@@ -2689,7 +2707,8 @@ export function protectWords(source, options = {}) {
     extension: ".luau",
     protection:
       "VXC-V10-DUAL-LAYER-ONLINE+WORD-INSN-CHAIN" +
-      (shieldConfig.enabled ? "+SHIELD" : ""),
+      (shieldConfig.enabled ? "+SHIELD" : "") +
+      (offlineV2 ? "+VXC-PROTECTION-V2-OFFLINE" : ""),
     authorization: onlineAuth ? { mode: "online-required", endpoint: onlineAuth.url } : { mode: "offline" },
     guardLayers: [
       "instruction-mac",
@@ -2701,6 +2720,7 @@ export function protectWords(source, options = {}) {
       "pre-parse-validation",
       "instruction-chain-digest",
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
+      ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
     ],
     transforms: {
@@ -2722,6 +2742,7 @@ export function protectWords(source, options = {}) {
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
+      offlineProtectionV2: Boolean(offlineV2),
       encryptedPayload: Boolean(shieldConfig.enabled && shieldConfig.encryptTables),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
@@ -2732,6 +2753,7 @@ export function protectWords(source, options = {}) {
       randomizedRuntimeNames: Boolean(shieldConfig.enabled && shieldConfig.randomizeNames),
       watermark: Boolean(shieldConfig.enabled && shieldConfig.watermark)
     },
+    v2: { enabled: Boolean(offlineV2), version: offlineV2 ? "2.0.0" : null, mode: offlineV2 ? "offline" : null, layers: offlineV2 ? getOfflineV2Layers() : [] },
     shield: {
       enabled: Boolean(shieldConfig.enabled),
       version: SHIELD_VERSION,
