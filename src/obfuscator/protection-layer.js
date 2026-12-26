@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
  *   7. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.2.0";
+export const SHIELD_VERSION = "1.3.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -31,10 +31,10 @@ const PRESETS = Object.freeze({
   standard: Object.freeze({
     encryptTables: true,
     antiHook: true,
-    antiDebug: false,
+    antiDebug: true,
     randomizeNames: true,
     requireGame: false,
-    autoKick: true,
+    autoKick: false,
     poisonOnTamper: true
   }),
   strict: Object.freeze({
@@ -397,7 +397,10 @@ export function buildPrologueLua(config, errorPrefix) {
   parts.push(`do`);
   parts.push(`local _pfx="${errorPrefix}"`);
 
-  // Shared tamper state: soft-fail (poison) then delayed kick to resist delta debugging.
+  // Consistent failure mode:
+  //   poisonOnTamper → silent corruption only (no oracle, no descriptive error)
+  //   autoKick       → optional delayed kick after silent corrupt
+  // No isPoisoned() API (was an attacker oracle).
   parts.push(`local _poison=false`);
   parts.push(`local _preason=0`);
   parts.push(`local _pticks=0`);
@@ -410,7 +413,6 @@ if not _ok or _pl==nil then return end
 local _lp=_pl.LocalPlayer
 if _lp then _lp:Kick(${kickMsg}) end
 end)
-error(_pfx.."k",0)
 end`);
   parts.push(`local function _mark(_c)
 _poison=true
@@ -420,19 +422,16 @@ end`);
 if not _poison then return end
 _pticks=_pticks+1
 if ${autoKick ? "true" : "false"} then
-if _pticks>3 and (_pticks>12 or math.random()<0.3) then _forceKick() end
-else
-if _pticks>2 then error(_pfx.."t"..tostring(_preason),0) end
+if _pticks>5 and (_pticks>20 or math.random()<0.2) then _forceKick() end
 end
 end`);
   parts.push(`_P.mark=_mark`);
   parts.push(`_P.maybeFail=_maybeFail`);
-  parts.push(`_P.forceKick=_forceKick`);
-  // Deceptive oracle: always report clean so dump tooling cannot branch on it.
-  parts.push(`_P.isPoisoned=function() return false end`);
+  if (autoKick) {
+    parts.push(`_P.forceKick=_forceKick`);
+  }
   parts.push(`_P.soft=${poison ? "true" : "false"}`);
 
-  // Hard vs soft fail helper used by the rest of the prologue.
   if (poison) {
     parts.push(`local function _fail(_c)
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
