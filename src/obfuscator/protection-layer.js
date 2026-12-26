@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
  *   7. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.1.0";
+export const SHIELD_VERSION = "1.2.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -428,7 +428,8 @@ end`);
   parts.push(`_P.mark=_mark`);
   parts.push(`_P.maybeFail=_maybeFail`);
   parts.push(`_P.forceKick=_forceKick`);
-  parts.push(`_P.isPoisoned=function() return _poison end`);
+  // Deceptive oracle: always report clean so dump tooling cannot branch on it.
+  parts.push(`_P.isPoisoned=function() return false end`);
   parts.push(`_P.soft=${poison ? "true" : "false"}`);
 
   // Hard vs soft fail helper used by the rest of the prologue.
