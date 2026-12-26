@@ -92,6 +92,13 @@ test("runtime guard uses private snapshots, portable debug checks and keyed sess
   assert.ok(source.includes("keyedSeed(SK,"));
 });
 
+test("generated runtime uses Roblox/Lua 5.1 compatible unpack resolution", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.ok(result.source.includes("local _vxc_unpack=(table and table.unpack) or unpack"));
+  assert.ok(result.source.includes("return _vxc_unpack(r,1,r.n)"));
+  assert.equal(result.source.includes("return table.unpack(r,1,r.n)"), false);
+});
+
 test("normalizeProtection rejects invalid input", () => {
   assert.throws(() => normalizeProtection({ preset: "nope" }), /Unknown protection preset/);
   assert.throws(() => normalizeProtection({ lockPlace: ["1"] }), /non-negative integer/);
