@@ -33,9 +33,9 @@ test("normalizeProtection applies presets", () => {
   assert.equal(light.poisonOnTamper, false);
 
   const standard = normalizeProtection({ preset: "standard" });
-  assert.equal(standard.autoKick, true);
+  assert.equal(standard.autoKick, false);
   assert.equal(standard.poisonOnTamper, true);
-  assert.equal(standard.antiDebug, false);
+  assert.equal(standard.antiDebug, true);
 
   const strict = normalizeProtection({ preset: "strict" });
   assert.equal(strict.antiDebug, true);
@@ -61,6 +61,13 @@ test("normalizeProtection applies presets", () => {
   assert.equal(custom.poisonOnTamper, true);
   assert.equal(custom.kickMessage, "Nope");
   assert.equal(custom.watermark, "client-42");
+});
+
+test("anti-debug does not treat executor environment helpers as tampering", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.equal(result.shield.enabled, true);
+  assert.ok(!result.source.includes('_has("getgenv")'));
+  assert.ok(!result.source.includes('_has("writefile")'));
 });
 
 test("normalizeProtection rejects invalid input", () => {
