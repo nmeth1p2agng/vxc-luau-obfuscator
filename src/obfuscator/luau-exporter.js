@@ -2079,11 +2079,13 @@ end
 local SBR={}
 local SCT={}
 local SRT={}
+-- Roblox Luau provides table.unpack; the fallback keeps Lua 5.1 compatible.
+local _vxc_unpack=(table and table.unpack) or unpack
 local function P(...)
 return {n=select("#",...),...}
 end
 local function U(r)
-return table.unpack(r,1,r.n)
+return _vxc_unpack(r,1,r.n)
 end
 local function truthy(v)
 return not (v==nil or v==false)
