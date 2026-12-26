@@ -1260,44 +1260,46 @@ NONE=${ARG_NONE}`;
 
   const prologueLua = protectedMode
     ? buildPrologueLua(config, errorPrefix)
-    : "";
+    : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
+local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_corrupt`;
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
 
   const guardCalls = [];
   if (protectedMode) {
-    if (config.antiHook) guardCalls.push("if _P.guard then _P.guard() end");
+    if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.antiDebug) {
       // Full env suite at run entry: debug + timing + NaN + GUID + env-log
-      guardCalls.push("if _P.envscan then _P.envscan() elseif _P.dbg then _P.dbg() end");
+      guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
     }
     if (
       config.requireGame ||
       config.lockPlace.length > 0 ||
       config.lockUser.length > 0
     ) {
-      guardCalls.push("if _P.lock then _P.lock(E and E.game) end");
+      guardCalls.push("if _vxc_lock then _vxc_lock(E and E.game) end");
     }
     if (config.poisonOnTamper || config.autoKick) {
-      guardCalls.push("if _P.maybeFail then _P.maybeFail() end");
+      guardCalls.push("if _vxc_maybeFail then _vxc_maybeFail() end");
     }
   }
   const runGuardLua = guardCalls.join("\n");
 
   const recheckParts = [];
   if (protectedMode && config.antiHook) {
-    recheckParts.push("if vcount%((SK%11)+13)==0 and _P.guard then _P.guard() end");
+    recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
   }
   if (protectedMode && config.antiDebug) {
     // Stagger heavy checks so they don't all run on the same tick.
-    recheckParts.push("if vcount%((SK%17)+19)==0 and _P.dbg then _P.dbg() end");
-    recheckParts.push("if vcount%((SK%23)+29)==0 and _P.timing then _P.timing() end");
-    recheckParts.push("if vcount%((SK%19)+31)==0 and _P.nancheck then _P.nancheck() end");
-    recheckParts.push("if vcount%((SK%37)+41)==0 and _P.guidcheck then _P.guidcheck() end");
-    recheckParts.push("if vcount%((SK%13)+37)==0 and _P.envlog then _P.envlog() end");
+    recheckParts.push("if vcount%((SK%17)+19)==0 and _vxc_dbg then _vxc_dbg() end");
+    recheckParts.push("if vcount%((SK%23)+29)==0 and _vxc_timing then _vxc_timing() end");
+    recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
+    recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
+    recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
   }
   if (protectedMode && (config.poisonOnTamper || config.autoKick)) {
-    recheckParts.push("if _P.maybeFail then _P.maybeFail() end");
+    recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -1384,7 +1386,6 @@ end
 end
 local function vx_run(...)
 @@AUTHGATE@@
-@@RUNGUARD@@
 local Z,H,C,W,M,R,D,MH,CH,NONE
 local pc=1
 local K=0
@@ -1427,18 +1428,30 @@ H=(H+SK)%32768
 CH=(CH+SK*7)%4294967296
 MH=(MH+SK*11)%4294967296
 end
+_vxc_corrupt=_corrupt
 local function B(m)
-if type(_P)=="table" and _P.soft and _P.mark then
+if _vxc_soft and _vxc_mark then
 local code=type(m)=="number" and m or (type(m)=="string" and #m or 1)
-_P.mark(code)
+_vxc_mark(code)
 _corrupt()
-if _P.maybeFail then _P.maybeFail() end
+if _vxc_maybeFail then _vxc_maybeFail() end
 return
 end
 error("@@EPREFIX@@"..tostring(m),0)
 end
 local function u32(n)
 return n%4294967296
+end
+-- Compact keyed 32-bit ARX-style mixer. This is an integrity checksum,
+-- not a cryptographic substitute for a server-held MAC key.
+local function keyedSeed(key,salt)
+return u32(key*65599+salt*257+0x2f1b)
+end
+local function keyedStep(chain,key,pop,arg,index)
+local x=u32(chain+key*65599+index*257+pop*131+arg*17)
+x=u32(x*65599+key+pop*97+11)
+x=u32(x*257+arg+index*17+29)
+return x
 end
 local function bxor(a,b)
 local r,bit=0,1
@@ -1457,7 +1470,7 @@ K=(Z*7+0x2f1b)%4294967296
 local function G(i)
 if not _armed then
 _corrupt()
-if type(_P)=="table" and _P.mark then _P.mark(41) end
+if _vxc_mark then _vxc_mark(41) end
 return ""
 end
 local raw=C[i]
@@ -1478,13 +1491,13 @@ local function check()
 _check_n=_check_n+1
 if not _armed then
 -- Unarmed integrity probe = dump tooling. Poison + wipe, do not report clean OK.
-if type(_P)=="table" and _P.mark then _P.mark(42) end
+if _vxc_mark then _vxc_mark(42) end
 _wipe()
 B("guard:session")
 return
 end
 if _check_n>8 then
-if type(_P)=="table" and _P.mark then _P.mark(43) end
+if _vxc_mark then _vxc_mark(43) end
 _wipe()
 B("guard:check-flood")
 return
@@ -1504,7 +1517,7 @@ mapCount=mapCount+1
 mapSum=(mapSum+k*31+v*17)%4294967296
 end
 if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
-local chain=(Z*7+0x2f1b)%4294967296
+local chain=keyedSeed(SK,Z)
 for i=1,n do
 local w=W[i]
 if type(w)~="number" or w<0 or w%1~=0 then B("guard:word-type") end
@@ -1523,10 +1536,7 @@ secondary=(secondary*33+(i-1)+29)%4294967296
 -- Session-keyed seal: R was folded with SK at arm.
 secondary=u32(secondary+SK*65599+i*257)
 if R[i]~=secondary then B("guard:word-seal") end
-chain=(chain+Z+(i-1)*193+pop*131+a*71+11)%4294967296
-chain=(chain*33+101)%4294967296
-chain=(chain*33+pop+7)%4294967296
-chain=(chain*33+a+13)%4294967296
+chain=keyedStep(chain,SK,pop,a,i-1)
 end
 if chain~=CH then B("guard:chain") end
 -- Seal verification only (raw bytes). Do NOT call G() — that would fill cache
@@ -1584,7 +1594,7 @@ local SELF=string.char(115,101,108,102)
 read_tok=function()
 if not _armed then
 _corrupt()
-if type(_P)=="table" and _P.mark then _P.mark(44) end
+if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
 end
 _tok_n=_tok_n+1
@@ -1593,7 +1603,7 @@ _tok_n=_tok_n+1
 -- of program size (re-scan / repeated dump loops).
 local _wn=#W
 if _wn>0 and _tok_n>_wn*2+8 then
-if type(_P)=="table" and _P.mark then _P.mark(45) end
+if _vxc_mark then _vxc_mark(45) end
 _wipe()
 return @@EOF@@,NONE,nil
 end
@@ -1612,10 +1622,7 @@ x=(x*33+7)%32768
 if x~=mac then B("mac") end
 local s=M[pop]
 if s==nil then B("op") end
-K=(K+Z+idx*193+pop*131+a*71+11)%4294967296
-K=(K*33+101)%4294967296
-K=(K*33+pop+7)%4294967296
-K=(K*33+a+13)%4294967296
+K=keyedStep(K,SK,pop,a,idx)
 pc=pc+1
 local text=nil
 if a~=NONE then text=G(a) end
@@ -2414,14 +2421,25 @@ _armed=true
 _tok_n=0
 _check_n=0
 pc=1
--- Per-session key from runtime entropy (tick + addresses + salt).
+-- Per-session key from independent runtime entropy sources.
+-- tostring(table) is mixed as opaque text; no pointer format is assumed.
 do
-local t0=0
-pcall(function() t0=os.clock() end)
-local r1=math.floor((t0*1e6)%2147483647)
-local r2=(Z%10007)*9973
-local r3=(#W*7919+#C*7907)%2147483647
-SK=u32(r1*1664525+r2+r3+1013904223)
+local h=u32(Z*65599+#W*257+#C*131+0x9e3779)
+local function mixNumber(v,tag)
+if type(v)=="number" and v==v then
+local q=math.floor(math.abs(v)*1000003)
+h=u32(h*65599+u32(q)+tag*257)
+end
+end
+pcall(function() mixNumber(os.time(),1) end)
+pcall(function() mixNumber(os.clock()*1000000,2) end)
+pcall(function() if type(tick)=="function" then mixNumber(tick()*1000000,3) end end)
+pcall(function() mixNumber(math.random()*2147483647,4) end)
+pcall(function()
+local ptr=tostring({})
+for i=1,#ptr do h=u32(h*257+string.byte(ptr,i)+i*17) end
+end)
+SK=u32(h)
 if SK==0 then SK=1 end
 end
 -- Session-fold secondary seals so static R[] alone is not enough to validate.
@@ -2432,8 +2450,18 @@ for i=1,#D do
 D[i]=u32((D[i] or 0)+SK*97+i*51)
 end
 -- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
--- Rebuild expected chain with session-neutral seed; K tracks execution.
-K=(Z*7+0x2f1b)%4294967296
+-- Build the session-keyed whole-stream digest; K follows executed words.
+CH=keyedSeed(SK,Z)
+for i=1,#W do
+local w=W[i]
+local mac=w%32768
+local t=math.floor(w/32768)
+local a=t%262144
+local pop=math.floor(t/262144)
+CH=keyedStep(CH,SK,pop,a,i-1)
+end
+K=keyedSeed(SK,Z)
+@@RUNGUARD@@
 check()
 loop_depth=0
 vararg_ok=true
