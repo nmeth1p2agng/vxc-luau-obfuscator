@@ -18,6 +18,7 @@ const PROTECTION_KEYS = [
 
 function resolveOptions(body, options) {
   const opts = { ...options };
+  if (opts.v2 === undefined && body.v2 !== undefined) opts.v2 = body.v2;
 
   if (opts.protection === undefined) {
     if (body.protection !== undefined) {
