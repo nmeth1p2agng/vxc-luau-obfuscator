@@ -82,8 +82,8 @@ test("runtime guard uses private snapshots, portable debug checks and keyed sess
   assert.equal(/\\b_P\\b/.test(source), false);
   assert.equal(source.includes("getinfo"), false);
   assert.ok(source.includes("gethook"));
-  assert.ok(source.includes("getconstants"));
-  assert.ok(source.includes("getproto"));
+  assert.equal(source.includes("getconstants"), false);
+  assert.equal(source.includes("getproto"), false);
   assert.ok(source.includes("_vxc_corrupt=_corrupt"));
   assert.ok(source.includes("os.time()"));
   assert.ok(source.includes("os.clock()"));
@@ -236,4 +236,13 @@ test("export API rejects invalid protection options", () => {
   const bad = invokeHandler({ code: SAMPLE, protection: { preset: "bogus" } });
   assert.equal(bad.statusCode, 400);
   assert.equal(bad.payload.success, false);
+});
+
+test("export API enables offline V2 from a top-level flag", () => {
+  const result = invokeHandler({ code: SAMPLE, v2: true });
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.payload.v2.enabled, true);
+  assert.equal(result.payload.v2.mode, "offline");
+  assert.ok(result.payload.protection.includes("+VXC-PROTECTION-V2-OFFLINE"));
+  assert.equal(result.payload.authorization.mode, "offline");
 });
