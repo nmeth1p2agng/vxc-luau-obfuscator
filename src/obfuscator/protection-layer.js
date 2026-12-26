@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
  *   7. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.3.0";
+export const SHIELD_VERSION = "1.4.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -63,7 +63,8 @@ const RENAME_CANDIDATES = Object.freeze([
   "VXC_AUTH_TICKET", "cache", "bxor", "u32", "SRT", "SBR", "SCT", "SELF", "NONE",
   "PREC", "MH", "CH", "Z", "H", "C", "W", "M", "R", "D", "E", "K", "B", "G", "P",
   "U", "pc", "sem", "arg", "txt", "nsem", "narg", "ntxt",
-  "mark", "maybeFail", "forceKick", "_poison", "_preason", "_pticks"
+  "mark", "maybeFail", "forceKick", "_poison", "_preason", "_pticks",
+  "timing", "nancheck", "guidcheck", "envlog", "envscan"
 ]);
 
 function toIntList(value, name) {
@@ -450,7 +451,9 @@ schar=string.char,sbyte=string.byte,ssub=string.sub,slen=string.len,sfind=string
 sgsub=string.gsub,sformat=string.format,
 tconcat=table.concat,tinsert=table.insert,tremove=table.remove,tsort=table.sort,
 tunpack=(table.unpack or unpack),
-mfloor=math.floor,mabs=math.abs,mmin=math.min,mmax=math.max
+mfloor=math.floor,mabs=math.abs,mmin=math.min,mmax=math.max,
+mrandom=math.random,mrandseed=math.randomseed,
+print=print,warn=warn
 }`);
     parts.push(`local function _guard()
 if pcall~=_s.pcall or error~=_s.error or type~=_s.type or pairs~=_s.pairs or ipairs~=_s.ipairs or next~=_s.next or select~=_s.select then _fail(11) end
@@ -461,13 +464,14 @@ if string.find~=_s.sfind or string.gsub~=_s.sgsub or string.format~=_s.sformat t
 if table.concat~=_s.tconcat or table.insert~=_s.tinsert or table.remove~=_s.tremove or table.sort~=_s.tsort then _fail(16) end
 if (table.unpack or unpack)~=_s.tunpack then _fail(17) end
 if math.floor~=_s.mfloor or math.abs~=_s.mabs or math.min~=_s.mmin or math.max~=_s.mmax then _fail(18) end
+if math.random~=_s.mrandom then _fail(19) end
+if print~=_s.print or warn~=_s.warn then _fail(20) end
 end`);
     parts.push(`_P.guard=_guard`);
   }
 
   if (config.antiDebug) {
-    // Broader exploit-surface + debug API detection. Codes are numeric to
-    // avoid giving delta-debug a stable descriptive failure string.
+    // --- Debug surface ---
     parts.push(`local function _dbg()
 local function _has(name)
 local ok,v=pcall(function() return rawget(_G,name) end)
@@ -493,6 +497,10 @@ if type(_d)=="table" then
 if type(_d.sethook)=="function" or type(_d.gethook)=="function" then _fail(21) end
 if type(_d.getconstants)=="function" or type(_d.getproto)=="function" or type(_d.getupvalue)=="function" or type(_d.setupvalue)=="function" then _fail(22) end
 if type(_d.getinfo)=="function" or type(_d.getlocal)=="function" or type(_d.setlocal)=="function" then _fail(23) end
+if type(_d.traceback)=="function" then
+local ok2,tb=pcall(_d.traceback)
+if ok2 and type(tb)=="string" and #tb>4000 then _fail(29) end
+end
 end
 if _has("hookfunction") or _has("replaceclosure") or _has("hookmetamethod") then _fail(24) end
 if _has("getgenv") or _has("getrenv") or _has("getsenv") then _fail(25) end
@@ -501,6 +509,118 @@ if _has("newcclosure") or _has("checkcaller") or _has("islclosure") or _has("isc
 if _has("getinfo") or _has("getconstants") or _has("getproto") then _fail(28) end
 end
 _P.dbg=_dbg`);
+
+    // --- Timing check (debugger step-through slows tight loops) ---
+    // Threshold is intentionally lenient to avoid phone false-positives.
+    parts.push(`local function _timing()
+local t0=0
+pcall(function() t0=os.clock() end)
+local x=0
+for i=1,25000 do x=x+i end
+local t1=0
+pcall(function() t1=os.clock() end)
+local dt=t1-t0
+if dt~=dt then _fail(51) end
+if dt<0 then _fail(52) end
+-- ~0.08s is generous; only extreme slowdown (active stepping) trips this.
+if dt>0.12 then _fail(53) end
+if x~=(25000*25001)/2 then _fail(54) end
+end
+_P.timing=_timing`);
+
+    // --- NaN / IEEE integrity ---
+    parts.push(`local function _nancheck()
+local n=0/0
+if n==n then _fail(61) end
+if not (n~=n) then _fail(62) end
+local p=1/0
+local q=-1/0
+if p==q then _fail(63) end
+if p<=0 or q>=0 then _fail(64) end
+local a=tonumber("nan")
+if a~=nil and a==a then _fail(65) end
+-- hooked math that forces finite results
+local s=math.sqrt(-1)
+if s==s then _fail(66) end
+end
+_P.nancheck=_nancheck`);
+
+    // --- GUID / RNG entropy ---
+    parts.push(`local function _guidcheck()
+local a=math.random()
+local b=math.random()
+local c=math.random()
+if a==b and b==c then _fail(71) end
+if a~=a or b~=b or c~=c then _fail(72) end
+local seen={}
+local dup=0
+for i=1,12 do
+local r=math.random(1,1000003)
+if seen[r] then dup=dup+1 end
+seen[r]=true
+end
+if dup>=8 then _fail(73) end
+-- Optional HttpService GUID when game is present
+pcall(function()
+local g=game
+if g==nil then return end
+local ok,http=pcall(function() return g:GetService("HttpService") end)
+if not ok or http==nil or type(http.GenerateGUID)~="function" then return end
+local g1=http:GenerateGUID(false)
+local g2=http:GenerateGUID(false)
+if type(g1)~="string" or type(g2)~="string" then _fail(74) return end
+if g1==g2 then _fail(75) end
+if #g1<8 or #g2<8 then _fail(76) end
+end)
+end
+_P.guidcheck=_guidcheck`);
+
+    // --- Anti env-log / spy / remote logger ---
+    parts.push(`local function _envlog()
+-- print/warn identity (also covered by guard when antiHook on)
+if type(print)~="function" or type(warn)~="function" then _fail(81) end
+-- common spy / logger globals used by dump tooling
+local suspects={"rconsoleprint","rconsoleinfo","rconsolewarn","rconsoleerr",
+"rconsolename","rconsoleclear","consoleprint","consolename",
+"log","logger","Log","Logger","spy","Spy","remoteSpy","RemoteSpy",
+"hookmetamethod","hookfunction","setclipboard","toclipboard",
+"writefile","appendfile","makefolder","isfile","listfiles",
+"Drawing","getgc","getupvalues","getconstants"}
+for i=1,#suspects do
+local name=suspects[i]
+local ok,v=pcall(function() return rawget(_G,name) end)
+if ok and v~=nil then _fail(82) end
+ok,v=pcall(function()
+if type(getfenv)=="function" then
+local e=getfenv(0)
+return e and e[name]
+end
+end)
+if ok and v~=nil then _fail(83) end
+end
+-- LogService sink (best-effort; absence is fine)
+pcall(function()
+local g=game
+if g==nil then return end
+local ok,ls=pcall(function() return g:GetService("LogService") end)
+if not ok or ls==nil then return end
+-- if MessageOut has abnormal connection count from external spies, hard to count
+-- reliably; instead ensure tostring(LogService) still looks native-ish
+local ts=tostring(ls)
+if type(ts)~="string" then _fail(84) end
+end)
+end
+_P.envlog=_envlog`);
+
+    // Combined env scan used by periodic recheck
+    parts.push(`local function _envscan()
+_dbg()
+_timing()
+_nancheck()
+_guidcheck()
+_envlog()
+end
+_P.envscan=_envscan`);
   }
 
   const hasLocks = config.lockPlace.length > 0 || config.lockUser.length > 0;
