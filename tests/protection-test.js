@@ -29,15 +29,27 @@ test("normalizeProtection applies presets", () => {
   assert.equal(light.enabled, true);
   assert.equal(light.antiDebug, false);
   assert.equal(light.randomizeNames, false);
+  assert.equal(light.autoKick, false);
+  assert.equal(light.poisonOnTamper, false);
+
+  const standard = normalizeProtection({ preset: "standard" });
+  assert.equal(standard.autoKick, true);
+  assert.equal(standard.poisonOnTamper, true);
+  assert.equal(standard.antiDebug, false);
 
   const strict = normalizeProtection({ preset: "strict" });
   assert.equal(strict.antiDebug, true);
   assert.equal(strict.requireGame, true);
   assert.equal(strict.encryptTables, true);
+  assert.equal(strict.autoKick, true);
+  assert.equal(strict.poisonOnTamper, true);
 
   const custom = normalizeProtection({
     preset: "light",
     antiDebug: true,
+    autoKick: true,
+    poisonOnTamper: true,
+    kickMessage: "Nope",
     lockPlace: [12345],
     lockUser: [777],
     watermark: "client-42"
@@ -45,6 +57,9 @@ test("normalizeProtection applies presets", () => {
   assert.deepEqual(custom.lockPlace, [12345]);
   assert.deepEqual(custom.lockUser, [777]);
   assert.equal(custom.antiDebug, true);
+  assert.equal(custom.autoKick, true);
+  assert.equal(custom.poisonOnTamper, true);
+  assert.equal(custom.kickMessage, "Nope");
   assert.equal(custom.watermark, "client-42");
 });
 
@@ -87,9 +102,14 @@ test("protection layers are reported and plaintext instruction blob is gone", ()
   assert.ok(shielded.shield.layers.includes("encrypted-payload-blob"));
   assert.ok(shielded.shield.layers.includes("runtime-builtin-attestation"));
   assert.ok(shielded.shield.layers.includes("anti-debug-hook-detection"));
+  assert.ok(shielded.shield.layers.includes("poisoned-state"));
+  assert.ok(shielded.shield.layers.includes("auto-kick-on-tamper"));
   assert.ok(shielded.shield.layers.includes("place-lock"));
   assert.ok(shielded.source.includes('local _B="'));
   assert.ok(!shielded.source.includes("W={"));
+  assert.ok(shielded.source.includes("_P.mark") || shielded.source.includes("mark"));
+  assert.equal(shielded.transforms.autoKick, true);
+  assert.equal(shielded.transforms.poisonOnTamper, true);
 });
 
 test("offline export does not call the online authorization gate", () => {
