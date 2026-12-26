@@ -2078,7 +2078,10 @@ local c=targets[1]
 if c.k~=129 and c.k~=130 then B("call") end
 return {k=104,c=c}
 end
-B("stat")
+-- Preserve the parser location and semantic token when a statement start
+-- is not recognized. This makes runtime parser failures actionable instead
+-- of collapsing every case into the opaque "stat" marker.
+B("stat@"..tostring(pc-1)..":"..tostring(sem))
 end
 local SBR={}
 local SCT={}
