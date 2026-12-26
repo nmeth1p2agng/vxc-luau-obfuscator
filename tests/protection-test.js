@@ -8,7 +8,8 @@ import {
   computeWatermarkTag,
   decodeShieldSource,
   extractShieldMeta,
-  parseShieldPayload
+  parseShieldPayload,
+  buildPrologueLua
 } from "../src/obfuscator/protection-layer.js";
 import { exportLuau } from "../src/obfuscator/luau-exporter.js";
 import exportLuauHandler from "../api/export-luau.js";
@@ -61,6 +62,23 @@ test("normalizeProtection applies presets", () => {
   assert.equal(custom.poisonOnTamper, true);
   assert.equal(custom.kickMessage, "Nope");
   assert.equal(custom.watermark, "client-42");
+});
+
+
+test("soft presets omit optional auto-kick runtime while strict preserves it", () => {
+  const light = buildPrologueLua(normalizeProtection({ preset: "light" }), "vxc:");
+  const standard = buildPrologueLua(normalizeProtection({ preset: "standard" }), "vxc:");
+  const strict = buildPrologueLua(normalizeProtection({ preset: "strict" }), "vxc:");
+
+  for (const source of [light, standard]) {
+    assert.equal(source.includes("local function _forceKick"), false);
+    assert.equal(source.includes("local function _maybeFail"), false);
+    assert.equal(source.includes("_lp:Kick("), false);
+  }
+
+  assert.equal(strict.includes("local function _forceKick"), true);
+  assert.equal(strict.includes("local function _maybeFail"), true);
+  assert.equal(strict.includes("_lp:Kick("), true);
 });
 
 test("exported Luau is a single line in every mode", () => {
