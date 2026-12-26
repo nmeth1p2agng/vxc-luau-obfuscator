@@ -6,6 +6,7 @@ process.env.VERCEL_URL = "vxc-test.vercel.app";
 
 const auth = await import("../src/security/online-auth.js");
 const exporter = await import("../src/obfuscator/luau-exporter.js");
+const shield = await import("../src/obfuscator/protection-layer.js");
 
 test("V10 ticket is valid and expires", () => {
   const now = 1_800_000_000_000;
@@ -55,4 +56,26 @@ frame.Parent = screenGui`;
   assert.match(result.source, /_vxc_parsing=true/);
   assert.match(result.source, /ast-root/);
   assert.ok(result.instructionCount > 0);
+});
+
+
+test("V10 standard-shield export preserves GUI statement token stream", () => {
+  const source = `local playerGui = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "test"
+screenGui.Parent = playerGui
+local frame = Instance.new("Frame")
+frame.Name = "Frame"
+frame.Size = UDim2.new(0, 200, 0, 100)
+frame.Position = UDim2.new(0.5, -100, 0.5, -50)
+frame.BackgroundColor3 = Color3.fromRGB(240, 244, 248)
+frame.BorderSizePixel = 0
+frame.Parent = screenGui`;
+  const result = exporter.exportLuau(source, { protection: { preset: "standard" } });
+  const decoded = shield.decodeShieldSource(result.source);
+  assert.equal(decoded.protected, true);
+  assert.equal(decoded.payload.wordCount, result.instructionCount);
+  assert.equal(decoded.payload.trailingBytes, 0);
+  assert.equal(Object.keys(decoded.payload.map).length, 63);
+  assert.match(result.source, /stat@/);
 });
