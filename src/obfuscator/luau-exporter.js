@@ -1272,27 +1272,6 @@ local _vxc_corrupt`;
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
 
-  // Bounded startup diagnostics. Keep the rate modest to avoid flooding the
-  // Roblox output window; the main VM starts only after this 3-second window.
-  const debugPreludeLua = `local _vxc_debugTask=task
-if type(_vxc_debugTask)=="table" and type(_vxc_debugTask.spawn)=="function" and type(_vxc_debugTask.wait)=="function" then
-local _vxc_debugRunning=true
-local _vxc_debugCounter=0
-local _vxc_debugDelay=0.1
-local _vxc_debugStart=os.clock()
-_vxc_debugTask.spawn(function()
-while _vxc_debugRunning and (os.clock()-_vxc_debugStart)<3 do
-_vxc_debugCounter+=1
-print("[VXC DEBUG] Message #".._vxc_debugCounter)
-warn("[VXC WARNING] Warning #".._vxc_debugCounter)
-_vxc_debugTask.wait(_vxc_debugDelay)
-end
-_vxc_debugRunning=false
-end)
-_vxc_debugTask.wait(3)
-_vxc_debugRunning=false
-end`;
-
   const guardCalls = [];
   if (protectedMode) {
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
@@ -2559,9 +2538,9 @@ end
   // Seal the entrypoint: VM locals live only inside vx_run. Replacing the
   // trailing call cannot reach read_tok/check/G/W/C — those upvalues are internal.
   // Factory mode returns a thin wrapper; non-factory self-invokes once.
-  let output = `${debugPreludeLua}\n` + (factory
+  let output = factory
     ? `${body}\nreturn (function()\nlocal _run=vx_run\nvx_run=nil\nreturn function(vxe,...)\nif vxe~=nil then E=vxe end\nreturn _run(...)\nend\nend)()\n`
-    : `${body}\nreturn (function(...)\nlocal _run=vx_run\nvx_run=nil\nreturn _run(...)\nend)(...)\n`);
+    : `${body}\nreturn (function(...)\nlocal _run=vx_run\nvx_run=nil\nreturn _run(...)\nend)(...)\n`;
 
   if (protectedMode) {
     const rename = config.randomizeNames
@@ -2633,7 +2612,29 @@ export function protectWords(source, options = {}) {
     throw new TypeError("VXC Protection V2 is offline and cannot use onlineAuth.");
   }
 
-  const tokens = tokenize(source);
+  // Compile startup diagnostics as ordinary source so their statements and
+  // string constants enter the same token stream and VM payload as user code.
+  // This keeps the diagnostics subject to the same obfuscation/protection path.
+  const debugDiagnosticsSource = `local _vxc_debugTask=task
+local _vxc_debugClock=os and os.clock
+if type(_vxc_debugTask)=="table" and type(_vxc_debugTask.spawn)=="function" and type(_vxc_debugTask.wait)=="function" and type(_vxc_debugClock)=="function" then
+local _vxc_debugRunning=true
+local _vxc_debugCounter=0
+local _vxc_debugStart=_vxc_debugClock()
+_vxc_debugTask.spawn(function()
+while _vxc_debugRunning and (_vxc_debugClock()-_vxc_debugStart)<3 do
+_vxc_debugCounter=_vxc_debugCounter+1
+print("[VXC DEBUG] Message #".._vxc_debugCounter)
+warn("[VXC WARNING] Warning #".._vxc_debugCounter)
+_vxc_debugTask.wait(0.1)
+end
+_vxc_debugRunning=false
+end)
+_vxc_debugTask.wait(3)
+_vxc_debugRunning=false
+end`;
+  const compileSource = `${debugDiagnosticsSource}\n${source}`;
+  const tokens = tokenize(compileSource);
   const significant = tokens.filter((token) => token.type !== "eof");
   if (significant.length > MAX_TOKENS) {
     throw new Error("Source contains too many tokens.");
