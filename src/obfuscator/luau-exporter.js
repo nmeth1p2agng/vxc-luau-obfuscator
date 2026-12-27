@@ -1229,7 +1229,8 @@ function emitLuau(program, factory, onlineAuth, shield = null, offlineV2 = null)
       key: shield.payload.key,
       alphabet: shield.payload.alphabet,
       blob: shield.payload.blob,
-      argNone: ARG_NONE
+      argNone: ARG_NONE,
+      antiDump: config.antiDump
     });
   } else {
     const cells = program.cells.map((cell) => `{${cell.join(",")}}`).join(",\n");
@@ -2542,7 +2543,7 @@ end
     : `${body}\nreturn (function(...)\nlocal _run=vx_run\nvx_run=nil\nreturn _run(...)\nend)(...)\n`;
 
   if (protectedMode) {
-    const rename = config.randomizeNames
+    const rename = (config.randomizeNames || config.antiDecompile)
       ? buildRenameMap(output, program.salt)
       : null;
     output = transformLua(output, { rename, stripComments: true });
@@ -2687,6 +2688,15 @@ end`;
     if (shieldConfig.encryptTables) {
       shieldLayers.push("encrypted-payload-blob", "per-build-build-key");
     }
+    if (shieldConfig.antiDump) {
+      shieldLayers.push("one-shot-vm-payload-cleanup");
+      if (shieldConfig.encryptTables) {
+        shieldLayers.push("transient-decoder-buffer-cleanup");
+      }
+    }
+    if (shieldConfig.antiDecompile) {
+      shieldLayers.push("per-build-runtime-symbol-renaming", "tokenized-word-instruction-vm");
+    }
     if (shieldConfig.antiHook) {
       shieldLayers.push("runtime-builtin-attestation");
     }
@@ -2770,6 +2780,8 @@ end`;
       serverSignedTicket: Boolean(onlineAuth),
       offlineProtectionV2: Boolean(offlineV2),
       encryptedPayload: Boolean(shieldConfig.enabled && shieldConfig.encryptTables),
+      antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
+      antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
