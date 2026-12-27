@@ -407,7 +407,14 @@ export function buildPrologueLua(config, errorPrefix) {
   const parts = [];
   parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
-local _vxc_corrupt`);
+local _vxc_corrupt
+local _vxc_at_ref=nil
+local function _vxc_at_bind()
+_vxc_at_ref=_vxc_corrupt
+end
+local function _vxc_at_verify()
+return type(_vxc_at_ref)=="function" and _vxc_corrupt==_vxc_at_ref
+end`);
   parts.push(`do`);
   parts.push(`local _pfx="${errorPrefix}"`);
 
@@ -448,12 +455,14 @@ end`);
 
   if (poison) {
     parts.push(`local function _fail(_c)
+if not _vxc_at_verify() then error("integrity",0) end
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
 if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
 ${autoKick ? "_maybeFail()" : ""}
 end`);
   } else {
     parts.push(`local function _fail(_c)
+if not _vxc_at_verify() then error("integrity",0) end
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
 if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
 ${autoKick ? "_maybeFail()" : ""}
