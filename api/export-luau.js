@@ -3,6 +3,8 @@ import { exportLuau } from "../src/obfuscator/luau-exporter.js";
 const PROTECTION_KEYS = [
   "preset",
   "encryptTables",
+  "antiDump",
+  "antiDecompile",
   "antiHook",
   "antiDebug",
   "randomizeNames",
