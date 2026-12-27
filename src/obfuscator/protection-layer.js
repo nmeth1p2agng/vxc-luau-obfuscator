@@ -11,16 +11,19 @@ import { createHash } from "node:crypto";
  *      on; any replacement mid-run is detected)
  *   3. optional anti-debug / exploit-surface detection
  *   4. optional PlaceId / UserId locks and game requirement
- *   5. per-build runtime identifier randomization and comment stripping
- *   6. optional watermark binding for leak tracing
- *   7. poisoned state + delayed auto-kick on tamper (anti delta-debug)
+ *   5. short-lived decoder-buffer cleanup and one-shot VM payload cleanup
+ *   6. per-build runtime symbol randomization and comment stripping
+ *   7. optional watermark binding for leak tracing
+ *   8. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.4.0";
+export const SHIELD_VERSION = "1.5.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
     encryptTables: true,
+    antiDump: true,
+    antiDecompile: true,
     antiHook: true,
     antiDebug: false,
     randomizeNames: false,
@@ -30,6 +33,8 @@ const PRESETS = Object.freeze({
   }),
   standard: Object.freeze({
     encryptTables: true,
+    antiDump: true,
+    antiDecompile: true,
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
@@ -39,6 +44,8 @@ const PRESETS = Object.freeze({
   }),
   strict: Object.freeze({
     encryptTables: true,
+    antiDump: true,
+    antiDecompile: true,
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
@@ -64,7 +71,10 @@ const RENAME_CANDIDATES = Object.freeze([
   "PREC", "MH", "CH", "Z", "H", "C", "W", "M", "R", "D", "E", "K", "B", "G", "P",
   "U", "pc", "sem", "arg", "txt", "nsem", "narg", "ntxt",
   "mark", "maybeFail", "forceKick", "_poison", "_preason", "_pticks",
-  "timing", "nancheck", "guidcheck", "envlog", "envscan"
+  "timing", "nancheck", "guidcheck", "envlog", "envscan",
+  "_map", "_chunks", "_ci", "_cur", "_cn", "_acc", "_bits",
+  "_n", "_v", "_d", "_x", "_p", "_rb", "_tl", "_tag", "_tb", "_S",
+  "_armed", "_tok_n", "_check_n", "_wipe", "_run"
 ]);
 
 function toIntList(value, name) {
@@ -138,6 +148,8 @@ export function normalizeProtection(input) {
     enabled: true,
     preset: presetName,
     encryptTables: pick("encryptTables"),
+    antiDump: pick("antiDump"),
+    antiDecompile: pick("antiDecompile"),
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
     randomizeNames: pick("randomizeNames"),
@@ -284,7 +296,7 @@ export function buildShieldPayload(program, config, { sourceIntegrity }) {
 /* Lua emitters                                                       */
 /* ------------------------------------------------------------------ */
 
-export function buildPayloadLua({ key, alphabet, blob, argNone }) {
+export function buildPayloadLua({ key, alphabet, blob, argNone, antiDump = true }) {
   return `do
 local _K1=${key}
 local _A="${alphabet}"
@@ -380,7 +392,17 @@ for i=1,_tl do _tb[i]=string.char(_rb(1)) end
 _tag=table.concat(_tb)
 end
 NONE=${argNone}
-end`;
+${antiDump ? `-- Drop transient plaintext and decoder references after unpacking.
+for i=1,#_chunks do _chunks[i]=nil end
+for k in pairs(_map) do _map[k]=nil end
+for i=1,#_cur do _cur[i]=nil end
+_S=""
+_B=""
+_A=""
+_ks=0
+_acc,_bits,_p,_n=0,0,0,0
+_tag=""
+` : ""}end`;
 }
 
 function luaStringLiteral(value) {
