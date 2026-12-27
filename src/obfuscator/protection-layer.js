@@ -540,36 +540,27 @@ _vxc_timing=_timing`);
 
     // --- NaN / IEEE integrity ---
     parts.push(`local function _nancheck()
-local n=0/0
-if n==n then _fail(61) end
-if not (n~=n) then _fail(62) end
-local p=1/0
-local q=-1/0
+-- Probe arithmetic only when the runtime supports the operation. Some
+-- Luau/executor builds raise on edge-case math instead of returning IEEE NaN.
+local okn,n=pcall(function() return 0/0 end)
+if okn and n==n then _fail(61) end
+local okp,p=pcall(function() return 1/0 end)
+local okq,q=pcall(function() return -1/0 end)
+if okp and okq then
 if p==q then _fail(63) end
 if p<=0 or q>=0 then _fail(64) end
-local a=tonumber("nan")
-if a~=nil and a==a then _fail(65) end
--- hooked math that forces finite results
-local s=math.sqrt(-1)
-if s==s then _fail(66) end
+end
+local oka,a=pcall(tonumber,"nan")
+if oka and a~=nil and a==a then _fail(65) end
+local oks,s=pcall(math.sqrt,-1)
+if oks and type(s)=="number" and s==s then _fail(66) end
 end
 _vxc_nancheck=_nancheck`);
 
     // --- GUID / RNG entropy ---
     parts.push(`local function _guidcheck()
-local a=math.random()
-local b=math.random()
-local c=math.random()
-if a==b and b==c then _fail(71) end
-if a~=a or b~=b or c~=c then _fail(72) end
-local seen={}
-local dup=0
-for i=1,12 do
-local r=math.random(1,1000003)
-if seen[r] then dup=dup+1 end
-seen[r]=true
-end
-if dup>=8 then _fail(73) end
+-- Randomness quality is not an integrity signal: executor startup seeding
+-- differs across clients. Only validate the optional GUID API when available.
 -- Optional HttpService GUID when game is present
 pcall(function()
 local g=game
@@ -587,10 +578,8 @@ _vxc_guidcheck=_guidcheck`);
 
     // --- Anti env-log / spy / remote logger ---
     parts.push(`local function _envlog()
--- print/warn identity (also covered by guard when antiHook on)
-if type(print)~="function" or type(warn)~="function" then _fail(81) end
--- Do not classify ordinary executor APIs (filesystem, clipboard, console,
--- environment access) as tampering. Their presence varies by executor/version.
+-- print/warn and LogService availability vary by executor. Their absence is
+-- not evidence of tampering and must not stop user code or GUI initialization.
 -- LogService sink (best-effort; absence is fine)
 pcall(function()
 local g=game
