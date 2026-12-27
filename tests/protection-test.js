@@ -124,6 +124,14 @@ test("tamper module binds the VM corruption closure and validates it before fail
   assert.ok(result.shield.layers.includes("vm-word-instruction-encoding"));
 });
 
+test("executor compatibility probes do not treat scheduler, RNG, or optional globals as tampering", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  const source = result.source;
+  assert.ok(source.includes("local oks,s=pcall(math.sqrt,-1)"));
+  assert.equal(source.includes('if type(print)~="function" or type(warn)~="function" then _fail(81) end'), false);
+  assert.equal(source.includes("if dup>=8 then _fail(73) end"), false);
+});
+
 test("unreliable analysis-tool presence checks and string.dump monkeypatch are not injected", () => {
   const result = exportLuau(SAMPLE, { protection: { preset: "strict" } });
   assert.equal(result.source.includes("string.dump = function"), false);
