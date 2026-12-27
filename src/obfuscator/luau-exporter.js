@@ -1440,6 +1440,7 @@ CH=(CH+SK*7)%4294967296
 MH=(MH+SK*11)%4294967296
 end
 _vxc_corrupt=_corrupt
+if _vxc_at_bind then _vxc_at_bind() end
 -- Parser errors must always stop parsing. Soft-fail is only valid after a
 -- complete AST exists; otherwise parse_atom/parse_stat can return nil and
 -- later code crashes while indexing node.k.
@@ -2698,6 +2699,11 @@ end`;
         "anti-env-log"
       );
     }
+    shieldLayers.push(
+      "vm-word-instruction-encoding",
+      "payload-lifetime-cleanup",
+      "corrupt-reference-binding"
+    );
     if (shieldConfig.poisonOnTamper) {
       shieldLayers.push("poisoned-state");
     }
