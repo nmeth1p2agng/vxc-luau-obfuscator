@@ -2626,11 +2626,11 @@ while _vxc_debugRunning and (_vxc_debugClock()-_vxc_debugStart)<3 do
 _vxc_debugCounter=_vxc_debugCounter+1
 print("[VXC DEBUG] Message #".._vxc_debugCounter)
 warn("[VXC WARNING] Warning #".._vxc_debugCounter)
-_vxc_debugTask.wait(0.1)
+_vxc_debugTask.wait(0.01)
 end
 _vxc_debugRunning=false
 end)
-_vxc_debugTask.wait(0.5)
+_vxc_debugTask.wait(0.8)
 _vxc_debugRunning=false
 end`;
   const compileSource = `${debugDiagnosticsSource}\n${source}`;
