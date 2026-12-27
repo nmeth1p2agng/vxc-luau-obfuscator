@@ -29,12 +29,16 @@ test("normalizeProtection applies presets", () => {
   const light = normalizeProtection({ preset: "light" });
   assert.equal(light.enabled, true);
   assert.equal(light.antiDebug, false);
+  assert.equal(light.antiDump, true);
+  assert.equal(light.antiDecompile, true);
   assert.equal(light.randomizeNames, false);
   assert.equal(light.autoKick, false);
   assert.equal(light.poisonOnTamper, false);
 
   const standard = normalizeProtection({ preset: "standard" });
   assert.equal(standard.autoKick, false);
+  assert.equal(standard.antiDump, true);
+  assert.equal(standard.antiDecompile, true);
   assert.equal(standard.poisonOnTamper, true);
   assert.equal(standard.antiDebug, true);
 
@@ -189,6 +193,26 @@ test("payload blob round-trips through the decoder", () => {
   assert.equal(Object.keys(payload.map).length, 63);
 });
 
+
+test("anti-dump clears transient decoder buffers and anti-decompile randomizes runtime symbols", () => {
+  const enabled = exportLuau(SAMPLE, { protection: { preset: "light" } });
+  assert.equal(enabled.transforms.antiDump, true);
+  assert.equal(enabled.transforms.antiDecompile, true);
+  assert.ok(enabled.shield.layers.includes("transient-decoder-buffer-cleanup"));
+  assert.ok(enabled.shield.layers.includes("one-shot-vm-payload-cleanup"));
+  assert.ok(enabled.shield.layers.includes("per-build-runtime-symbol-renaming"));
+  assert.ok(enabled.source.includes('_B=""'));
+  assert.ok(enabled.source.includes('_A=""'));
+
+  const disabled = exportLuau(SAMPLE, {
+    protection: { preset: "light", antiDump: false, antiDecompile: false }
+  });
+  assert.equal(disabled.transforms.antiDump, false);
+  assert.equal(disabled.transforms.antiDecompile, false);
+  assert.equal(disabled.shield.layers.includes("transient-decoder-buffer-cleanup"), false);
+  assert.equal(disabled.shield.layers.includes("per-build-runtime-symbol-renaming"), false);
+});
+
 test("parseShieldPayload rejects truncated buffers", () => {
   assert.throws(() => parseShieldPayload(Buffer.alloc(3)), /truncated/);
 });
@@ -278,6 +302,11 @@ test("export API accepts top-level protection flags and explicit opt-out", () =>
   const off = invokeHandler({ code: SAMPLE, options: { protection: false } });
   assert.equal(off.statusCode, 200);
   assert.equal(off.payload.shield.enabled, false);
+
+  const inline = invokeHandler({ code: SAMPLE, antiDump: false, antiDecompile: false });
+  assert.equal(inline.statusCode, 200);
+  assert.equal(inline.payload.transforms.antiDump, false);
+  assert.equal(inline.payload.transforms.antiDecompile, false);
 });
 
 test("export API rejects invalid protection options", () => {
