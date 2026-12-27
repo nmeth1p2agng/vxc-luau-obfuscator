@@ -110,6 +110,28 @@ test("runtime guard uses private snapshots, portable debug checks and keyed sess
   assert.ok(source.includes("keyedSeed(SK,"));
 });
 
+test("tamper module binds the VM corruption closure and validates it before failure handling", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  const source = result.source;
+  assert.ok(source.includes("local _vxc_at_ref=nil"));
+  assert.ok(source.includes("local function _vxc_at_bind()"));
+  assert.ok(source.includes("local function _vxc_at_verify()"));
+  assert.ok(source.includes("_vxc_corrupt=_corrupt"));
+  assert.ok(source.includes("if _vxc_at_bind then _vxc_at_bind() end"));
+  assert.ok(source.includes('if not _vxc_at_verify() then error("integrity",0) end'));
+  assert.ok(result.shield.layers.includes("corrupt-reference-binding"));
+  assert.ok(result.shield.layers.includes("payload-lifetime-cleanup"));
+  assert.ok(result.shield.layers.includes("vm-word-instruction-encoding"));
+});
+
+test("unreliable analysis-tool presence checks and string.dump monkeypatch are not injected", () => {
+  const result = exportLuau(SAMPLE, { protection: { preset: "strict" } });
+  assert.equal(result.source.includes("string.dump = function"), false);
+  assert.equal(result.source.includes('"decompile"'), false);
+  assert.equal(result.source.includes('"getconstants"'), false);
+  assert.equal(result.source.includes('"dumpstring"'), false);
+});
+
 test("generated runtime uses Roblox/Lua 5.1 compatible unpack resolution", () => {
   const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
   assert.ok(result.source.includes("local _vxc_unpack=(table and table.unpack) or unpack"));
