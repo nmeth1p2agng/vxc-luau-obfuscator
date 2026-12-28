@@ -70,6 +70,23 @@ test("normalizeProtection applies presets", () => {
 });
 
 
+test("VXC Executor Environment Check validates baseline runtime compatibility", () => {
+  const standard = normalizeProtection({ preset: "standard" });
+  assert.equal(standard.executorCheck, true);
+
+  const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.equal(enabled.transforms.executorCheck, true);
+  assert.ok(enabled.guardLayers.includes("executor-runtime-compatibility-check"));
+  assert.ok(enabled.source.includes("_vxc_executor_check"));
+  assert.ok(enabled.source.includes("VXC: unsupported runtime environment"));
+
+  const disabled = exportLuau(SAMPLE, {
+    protection: { preset: "standard", executorCheck: false }
+  });
+  assert.equal(disabled.transforms.executorCheck, false);
+  assert.equal(disabled.source.includes("_vxc_executor_check"), false);
+});
+
 test("VXC Trap Protection is enabled by default and can be explicitly disabled", () => {
   const standard = normalizeProtection({ preset: "standard" });
   assert.equal(standard.trapProtection, true);
@@ -369,6 +386,13 @@ test("export API rejects invalid protection options", () => {
   const bad = invokeHandler({ code: SAMPLE, protection: { preset: "bogus" } });
   assert.equal(bad.statusCode, 400);
   assert.equal(bad.payload.success, false);
+});
+
+test("export API accepts top-level executorCheck option", () => {
+  const enabled = invokeHandler({ code: SAMPLE, executorCheck: true });
+  assert.equal(enabled.payload.transforms.executorCheck, true);
+  const disabled = invokeHandler({ code: SAMPLE, executorCheck: false });
+  assert.equal(disabled.payload.transforms.executorCheck, false);
 });
 
 test("export API accepts top-level trapProtection option", () => {
