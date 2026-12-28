@@ -9,7 +9,8 @@ import {
   decodeShieldSource,
   extractShieldMeta,
   parseShieldPayload,
-  buildPrologueLua
+  buildPrologueLua,
+  getTrapProtectionNames
 } from "../src/obfuscator/protection-layer.js";
 import { exportLuau } from "../src/obfuscator/luau-exporter.js";
 import exportLuauHandler from "../api/export-luau.js";
@@ -76,6 +77,16 @@ test("VXC Trap Protection is enabled by default and can be explicitly disabled",
   assert.equal(disabled.trapProtection, false);
 });
 
+test("VXC trap identifiers are seed-derived, repeatable, and distinct", () => {
+  const first = getTrapProtectionNames(12345);
+  const repeat = getTrapProtectionNames(12345);
+  const other = getTrapProtectionNames(54321);
+  assert.deepEqual(first, repeat);
+  assert.notDeepEqual(first, other);
+  assert.equal(new Set(Object.values(first)).size, Object.values(first).length);
+  for (const name of Object.values(first)) assert.match(name, /^_q[a-z0-9]+$/);
+});
+
 test("VXC Trap Protection emits independent canary checks at entry and during VM rechecks", () => {
   const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
   assert.equal(enabled.transforms.trapProtection, true);
@@ -83,7 +94,9 @@ test("VXC Trap Protection emits independent canary checks at entry and during VM
   assert.ok(enabled.guardLayers.includes("vxc-trap-function-reference"));
   assert.ok(enabled.guardLayers.includes("vxc-trap-periodic-integrity"));
   assert.ok(enabled.source.includes("VXC trap integrity validation failed"));
-  assert.ok(enabled.source.includes("_vxc_trap_check"));
+  assert.match(enabled.source, /_q[a-z0-9]+/);
+  assert.equal(enabled.source.includes("_vxc_trap_check"), false);
+  assert.equal(enabled.source.includes("_trap_data"), false);
 
   const disabled = exportLuau(SAMPLE, {
     protection: { preset: "standard", trapProtection: false }
