@@ -1280,6 +1280,23 @@ local _vxc_corrupt`;
     ? `${prologueLua}\n${trapProtectionLua}`
     : prologueLua;
 
+  // Compatibility check validates only baseline Luau/Roblox runtime facilities.
+  // It deliberately does not fingerprint executor brands or inspect debugging tools.
+  const executorCheckLua = protectedMode && config.executorCheck
+    ? `local function _vxc_executor_check()
+if type(E)~="table" then return false end
+if type(pcall)~="function" or type(type)~="function" or type(pairs)~="function" or type(ipairs)~="function" then return false end
+if type(tostring)~="function" or type(tonumber)~="function" or type(select)~="function" or type(error)~="function" then return false end
+if type(math)~="table" or type(math.floor)~="function" then return false end
+if type(string)~="table" or type(string.byte)~="function" or type(string.sub)~="function" then return false end
+if type(table)~="table" or type(table.insert)~="function" or type(table.concat)~="function" then return false end
+return true
+end`
+    : "";
+  const executorCheckCall = protectedMode && config.executorCheck
+    ? 'if not _vxc_executor_check() then error("VXC: unsupported runtime environment",0) end'
+    : "";
+
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
   const v2CombinedCheckLua = offlineV2
@@ -1462,7 +1479,9 @@ if E.game==nil and type(_G)=="table" and _G.game~=nil then
 E=_G
 end
 end
+@@EXECUTORCHECK@@
 local function vx_run(...)
+@@EXECUTORCHECK_CALL@@
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
@@ -2586,6 +2605,8 @@ end
   const body = fill(template, {
     PAYLOAD: payloadLua,
     PROLOGUE: completePrologueLua,
+    EXECUTORCHECK: executorCheckLua,
+    EXECUTORCHECK_CALL: executorCheckCall,
     AUTHBLOCK: onlineAuth
       ? fill(authBlock, {
           AUTHURL: luaQuote(onlineAuth.url),
@@ -2781,6 +2802,9 @@ end`;
       "modular-runtime-validation",
       "modular-entry-and-periodic-coordination"
     );
+    if (shieldConfig.executorCheck) {
+      shieldLayers.push("executor-runtime-compatibility-check");
+    }
     if (shieldConfig.antiHook) {
       shieldLayers.push("runtime-builtin-attestation");
     }
@@ -2867,6 +2891,7 @@ end`;
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
       trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
+      executorCheck: Boolean(shieldConfig.enabled && shieldConfig.executorCheck),
       modularProtection: Boolean(shieldConfig.enabled),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
