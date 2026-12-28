@@ -177,6 +177,8 @@ export function normalizeProtection(input) {
 /* ------------------------------------------------------------------ */
 
 function makeRng(seed) {
+  // Classic LCG (Numerical Recipes). Kept for exact JS↔Luau stream parity.
+  // Cell-level session binding is handled in luau-exporter (SK fold), not here.
   let state = seed >>> 0;
   if (state === 0) state = 1;
   return () => {
@@ -312,9 +314,7 @@ local _B="${blob}"
 local _map={}
 for i=1,#_A do _map[string.byte(_A,i)]=i-1 end
 local _ks=_K1
--- Match JavaScript Math.imul(... ) >>> 0 exactly. A direct Luau
--- multiplication can exceed the exact-integer range of a double and
--- silently corrupt the decrypted payload on Roblox.
+-- Match JavaScript Math.imul(... ) >>> 0 exactly (LCG stream parity).
 local function _next32(_s)
 local _lo=_s%65536
 local _hi=math.floor(_s/65536)
