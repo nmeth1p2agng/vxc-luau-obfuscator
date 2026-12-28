@@ -122,3 +122,13 @@ return x`, { v2: true });
   assert.ok(result.source.includes("_vxc_v2_failed=true"));
   assert.ok(result.source.includes("{SRT,{n=0}}"));
 });
+
+test("V2C combines core VM integrity and offline V2 checks at entry and periodic rechecks", () => {
+  const result = exporter.exportLuau(`local x=1
+return x`, { v2: true });
+  assert.ok(result.source.includes("local function _vxc_v2c_check()"));
+  assert.ok(result.source.includes("local coreOk=check()"));
+  assert.ok(result.source.includes("local v2Ok=_vxc_v2_check()"));
+  assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true end"));
+  assert.ok(result.source.includes("if not _vxc_v2c_check() then return end"));
+});
