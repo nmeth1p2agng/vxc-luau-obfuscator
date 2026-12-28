@@ -7,6 +7,7 @@ import {
   buildRenameMap,
   buildShieldPayload,
   buildTrapProtectionLua,
+  getTrapProtectionNames,
   computeWatermarkTag,
   normalizeProtection,
   transformLua
@@ -1271,6 +1272,7 @@ NONE=${ARG_NONE}`;
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
+  const trapNames = getTrapProtectionNames(program.salt);
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
@@ -1311,7 +1313,7 @@ end`
     }
   }
   if (protectedMode && config.trapProtection) {
-    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
+    guardCalls.push(`if ${trapNames.check} and not ${trapNames.check}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`);
   }
   const runGuardLua = guardCalls.join("\n");
 
@@ -1331,7 +1333,7 @@ end`
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (protectedMode && config.trapProtection) {
-    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
+    recheckParts.push(`if vcount%((SK%31)+43)==0 and ${trapNames.check} and not ${trapNames.check}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`);
   }
   const recheckLua = recheckParts.join("\n");
 
