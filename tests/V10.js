@@ -179,3 +179,36 @@ test("VXC Runtime State Integrity seals VM cursor and chain state", () => {
   assert.ok((source.match(/_state_commit\(\)/g) || []).length >= 3);
   assert.match(source, /_state_check\(\)\s*heartbeat\(\)/);
 });
+
+
+test("VXC Control Flow Integrity V1 seals typed parser block entry, exit and token transitions", () => {
+  const result = exporter.exportLuau(`local function calculate(n)
+  local total = 0
+  for i = 1, n do
+    if i % 2 == 0 then
+      total = total + i
+    else
+      total = total + 1
+    end
+  end
+  while total < 100 do
+    total = total + 1
+  end
+  do
+    local marker = total
+    total = marker
+  end
+  return total
+end
+return calculate(10)`);
+  const source = result.source;
+  assert.match(source, /guard:control-flow-state/);
+  assert.match(source, /guard:control-flow-entry/);
+  assert.match(source, /guard:control-flow-exit/);
+  assert.match(source, /local function _flow_enter\(kind\)/);
+  assert.match(source, /local function _flow_leave\(kind\)/);
+  assert.match(source, /parse_block\(\{[^}]+\},3\)/);
+  assert.match(source, /parse_block\(\{[^}]+\},6\)/);
+  assert.equal(result.transforms.controlFlowIntegrity, true);
+  assert.ok(result.guardLayers.includes("parser-control-flow-state-integrity"));
+});
