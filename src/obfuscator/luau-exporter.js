@@ -6,6 +6,7 @@ import {
   buildPrologueLua,
   buildRenameMap,
   buildShieldPayload,
+  buildTrapProtectionLua,
   computeWatermarkTag,
   normalizeProtection,
   transformLua
@@ -1270,6 +1271,13 @@ NONE=${ARG_NONE}`;
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
+  const trapProtectionLua = protectedMode && config.trapProtection
+    ? buildTrapProtectionLua(program.salt)
+    : "";
+  const completePrologueLua = trapProtectionLua
+    ? `${prologueLua}\n${trapProtectionLua}`
+    : prologueLua;
+
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
 
@@ -1291,6 +1299,9 @@ local _vxc_corrupt`;
       guardCalls.push("if _vxc_maybeFail then _vxc_maybeFail() end");
     }
   }
+  if (protectedMode && config.trapProtection) {
+    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
+  }
   const runGuardLua = guardCalls.join("\n");
 
   const recheckParts = [];
@@ -1310,6 +1321,9 @@ local _vxc_corrupt`;
   }
   if (offlineV2) {
     recheckParts.push("if vcount%((Z%11)+37)==0 and not _vxc_v2_check() then _vxc_v2_failed=true end");
+  }
+  if (protectedMode && config.trapProtection) {
+    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -2514,7 +2528,7 @@ end
 
   const body = fill(template, {
     PAYLOAD: payloadLua,
-    PROLOGUE: prologueLua,
+    PROLOGUE: completePrologueLua,
     AUTHBLOCK: onlineAuth
       ? fill(authBlock, {
           AUTHURL: luaQuote(onlineAuth.url),
@@ -2697,6 +2711,9 @@ end`;
     if (shieldConfig.antiDecompile) {
       shieldLayers.push("per-build-runtime-symbol-renaming", "tokenized-word-instruction-vm");
     }
+    if (shieldConfig.trapProtection) {
+      shieldLayers.push("vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity");
+    }
     if (shieldConfig.antiHook) {
       shieldLayers.push("runtime-builtin-attestation");
     }
@@ -2782,6 +2799,7 @@ end`;
       encryptedPayload: Boolean(shieldConfig.enabled && shieldConfig.encryptTables),
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
+      trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
