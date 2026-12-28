@@ -1563,10 +1563,59 @@ key=u32(key*1664525+1013904223+(j-1))
 out[j]=string.char(bxor(raw[j],key%256))
 end
 local decoded=table.concat(out)
--- Consume each payload cell once; keep only its integrity state, not ciphertext.
+-- Best-effort transient buffer cleanup. Lua strings are immutable, so this
+-- releases references but cannot securely erase the returned plaintext string.
+for j=1,#out do out[j]=nil end
+for j=1,#raw do raw[j]=0 end
+-- Consume each payload cell once; retain neither its byte table nor fragments.
 C[i]={}
 T[i]=true
 return decoded
+end
+-- VXC Runtime Memory Integrity V1.
+-- Keep private references and expected dense-array sizes for core VM storage.
+-- This detects accidental/replacement/shape corruption; it is not tamper-proof
+-- against an attacker who can rewrite the generated runtime itself.
+local _mem_refs={C=C,W=W,R=R,D=D,Q=Q,M=M}
+local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q}
+-- Stage 8: snapshot the opcode map independently from its table reference.
+-- The order-independent sum complements the existing uniqueness/range checks.
+local function _mem_map_fingerprint(t)
+local count,sum=0,0
+for k,v in pairs(t) do
+if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 then
+return -1,-1
+end
+count=count+1
+sum=(sum+k*31+v*17)%4294967296
+end
+return count,sum
+end
+local _mem_map_count,_mem_map_sum=_mem_map_fingerprint(M)
+local function _mem_validate_table(t,expected)
+if type(t)~="table" or type(expected)~="number" or expected<0 then
+B("guard:memory-table")
+return false
+end
+local count=0
+for k in pairs(t) do
+if type(k)~="number" or k%1~=0 or k<1 or k>expected then
+B("guard:memory-index")
+return false
+end
+count=count+1
+end
+if count~=expected then
+B("guard:memory-cardinality")
+return false
+end
+for i=1,expected do
+if rawget(t,i)==nil then
+B("guard:memory-hole")
+return false
+end
+end
+return true
 end
 -- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
 -- Independent instruction, payload, and opcode-map validation lanes.
@@ -1587,6 +1636,14 @@ x=(x*33+7)%32768
 if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
 if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" or type(Q)~="table" or QB~=16 then B("guard:tables") end
+-- Verify identity and exact dense cardinality, not only Lua's undefined-on-holes #.
+if C~=_mem_refs.C or W~=_mem_refs.W or R~=_mem_refs.R or D~=_mem_refs.D or Q~=_mem_refs.Q or M~=_mem_refs.M then B("guard:memory-reference") end
+_mem_validate_table(W,_mem_sizes.W)
+_mem_validate_table(C,_mem_sizes.C)
+_mem_validate_table(R,_mem_sizes.R)
+_mem_validate_table(D,_mem_sizes.D)
+_mem_validate_table(Q,_mem_sizes.Q)
+if #W~=_mem_sizes.W or #C~=_mem_sizes.C or #R~=_mem_sizes.R or #D~=_mem_sizes.D or #Q~=_mem_sizes.Q then B("guard:memory-size") end
 if #R~=n or #D~=#C or #Q~=math.ceil(#D/QB) then B("guard:manifest-size") end
 local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
@@ -1596,6 +1653,9 @@ mapCount=mapCount+1
 mapSum=(mapSum+k*31+v*17)%4294967296
 end
 if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
+-- Cross-layer opcode-map seal: compare live contents to the independent
+-- generation-time snapshot as well as the legacy MH check.
+if mapCount~=_mem_map_count or mapSum~=_mem_map_sum then B("guard:map-manifest") end
 local chain=keyedSeed(SK,Z)
 for i=1,n do
 local w=W[i]
@@ -2925,6 +2985,12 @@ end`;
       "instruction-chain-digest",
       "parser-control-flow-state-integrity",
       "typed-block-entry-exit-validation",
+      "transient-string-buffer-reference-cleanup",
+      "consumed-ciphertext-byte-zeroing",
+      "runtime-memory-reference-integrity",
+      "runtime-memory-dense-cardinality-validation",
+      "opcode-map-reference-integrity-v3",
+      "cross-layer-opcode-map-manifest-v3",
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
       ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
@@ -2947,6 +3013,9 @@ end`;
       instructionChainDigest: true,
       controlFlowIntegrity: true,
       typedParserBlockValidation: true,
+      stringExposureReduction: true,
+      runtimeMemoryIntegrity: true,
+      multiLayerIntegrityV3: true,
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
