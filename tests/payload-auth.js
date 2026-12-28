@@ -75,3 +75,34 @@ test("legacy compatibility remains available when strict mode is disabled", () =
   }
 });
 
+
+test("production mode requires a server-held package HMAC secret", () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousVercelEnv = process.env.VERCEL_ENV;
+  const previousSecret = process.env.VXC_PACKAGE_AUTH_SECRET;
+  const previousRequired = process.env.VXC_REQUIRE_PACKAGE_HMAC;
+  try {
+    process.env.NODE_ENV = "production";
+    delete process.env.VERCEL_ENV;
+    delete process.env.VXC_PACKAGE_AUTH_SECRET;
+    delete process.env.VXC_REQUIRE_PACKAGE_HMAC;
+    assert.throws(
+      () => createPackage({ format: "VXC-PACK-1", data: "YWJjMTIz" }),
+      /VXC_PACKAGE_AUTH_SECRET must contain at least 32 UTF-8 bytes/
+    );
+
+    process.env.VXC_PACKAGE_AUTH_SECRET = SECRET;
+    const signed = createPackage({ format: "VXC-PACK-1", data: "YWJjMTIz" });
+    assert.equal(signed.auth.algorithm, "HMAC-SHA-256");
+    assert.equal(verifyPackage(signed).data, "YWJjMTIz");
+  } finally {
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousVercelEnv === undefined) delete process.env.VERCEL_ENV;
+    else process.env.VERCEL_ENV = previousVercelEnv;
+    if (previousSecret === undefined) delete process.env.VXC_PACKAGE_AUTH_SECRET;
+    else process.env.VXC_PACKAGE_AUTH_SECRET = previousSecret;
+    if (previousRequired === undefined) delete process.env.VXC_REQUIRE_PACKAGE_HMAC;
+    else process.env.VXC_REQUIRE_PACKAGE_HMAC = previousRequired;
+  }
+});
