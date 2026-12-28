@@ -151,3 +151,16 @@ test("VXC Per-Block Integrity validates groups of 16 payload cells", () => {
   assert.match(result.source, /guard:block-index/);
   assert.match(result.source, /Q=\{/);
 });
+
+
+test("VXC Runtime State Integrity seals VM cursor and chain state", () => {
+  const result = exporter.exportLuau("local value = 7\nreturn value");
+  const source = result.source;
+  assert.match(source, /guard:runtime-state/);
+  assert.match(source, /local function _state_value\(\)/);
+  assert.match(source, /local function _state_commit\(\)/);
+  assert.match(source, /local function _state_check\(\)/);
+  assert.match(source, /_state_check\(\)\s*_tok_n=_tok_n\+1/);
+  assert.ok((source.match(/_state_commit\(\)/g) || []).length >= 3);
+  assert.match(source, /_state_check\(\)\s*heartbeat\(\)/);
+});
