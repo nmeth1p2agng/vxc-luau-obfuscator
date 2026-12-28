@@ -1753,9 +1753,53 @@ local text=nil
 if a~=NONE then text=G(a) end
 return s,a,text
 end
+-- VXC Control Flow Integrity V1: track parser block entry/exit and
+-- token-cursor transitions. This validates parser consistency; it is not a
+-- cryptographic barrier against an attacker who can rewrite the generated VM.
+local _flow_stack,_flow_serial,_flow_stamp={},0,0
+local function _flow_value()
+local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+#_flow_stack*313+_flow_serial*97)
+x=u32(x*33+(sem or 0)*7+(arg or 0)*11+K%65521)
+for i=1,#_flow_stack do
+local f=_flow_stack[i]
+x=u32(x*257+f.id*31+f.kind*17+f.start*7+i*13)
+end
+return x
+end
+local function _flow_commit()
+_flow_stamp=_flow_value()
+end
+local function _flow_check()
+if type(_flow_stamp)~="number" or _flow_stamp~=_flow_value() then
+B("guard:control-flow-state")
+return false
+end
+return true
+end
+local function _flow_enter(kind)
+_flow_check()
+if type(kind)~="number" or kind%1~=0 or kind<1 or kind>9 or #_flow_stack>=256 then
+B("guard:control-flow-entry")
+end
+_flow_serial=_flow_serial+1
+_flow_stack[#_flow_stack+1]={id=_flow_serial,kind=kind,start=pc}
+_flow_commit()
+return _flow_serial
+end
+local function _flow_leave(kind)
+_flow_check()
+local f=_flow_stack[#_flow_stack]
+if not f or f.kind~=kind or pc<f.start then
+B("guard:control-flow-exit")
+end
+_flow_stack[#_flow_stack]=nil
+_flow_commit()
+end
 pull=function()
+_flow_check()
 sem,arg,txt=nsem,narg,ntxt
 nsem,narg,ntxt=read_tok()
+_flow_commit()
 end
 local function is_stop(list)
 for i=1,#list do
@@ -1814,7 +1858,7 @@ local saved_loop=loop_depth
 local saved_va=vararg_ok
 loop_depth=0
 vararg_ok=vararg
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},2)
 loop_depth=saved_loop
 vararg_ok=saved_va
 if sem~=@@END@@ then B("end") end
@@ -1996,7 +2040,9 @@ end
 local function lvalue(node)
 return node.k==125 or node.k==133 or node.k==132
 end
-parse_block=function(stops)
+parse_block=function(stops,flowKind)
+flowKind=flowKind or 1
+_flow_enter(flowKind)
 local stats={}
 while not is_stop(stops) do
 if sem==@@EOF@@ then B("eof") end
@@ -2013,6 +2059,7 @@ break
 end
 end
 end
+_flow_leave(flowKind)
 return {k=101,s=stats}
 end
 parse_stat=function()
@@ -2067,14 +2114,14 @@ while true do
 local cond=parse_expr(1)
 if sem~=@@THEN@@ then B("then") end
 pull()
-local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@})
+local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@},3)
 arms[#arms+1]={c=cond,b=body}
 if sem==@@ELSEIF@@ then pull() else break end
 end
 local elsebody=nil
 if sem==@@ELSE@@ then
 pull()
-elsebody=parse_block({@@END@@})
+elsebody=parse_block({@@END@@},4)
 end
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2086,7 +2133,7 @@ local cond=parse_expr(1)
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},5)
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2095,7 +2142,7 @@ end
 if sem==@@REPEAT@@ then
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@UNTIL@@})
+local body=parse_block({@@UNTIL@@},6)
 loop_depth=loop_depth-1
 if sem~=@@UNTIL@@ then B("until") end
 pull()
@@ -2119,7 +2166,7 @@ end
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},7)
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2135,7 +2182,7 @@ local exprs=parse_explist()
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},8)
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2143,7 +2190,7 @@ return {k=109,n=names,e=exprs,b=body}
 end
 if sem==@@DO@@ then
 pull()
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},9)
 if sem~=@@END@@ then B("end") end
 pull()
 return {k=110,b=body}
@@ -2605,6 +2652,7 @@ depth=0
 -- nsem=nil and the parser later reports the misleading stat@...:nil.
 _vxc_parsing=true
 nsem,narg,ntxt=read_tok()
+_flow_commit()
 pull()
 local root={
 parent=nil,
@@ -2613,7 +2661,7 @@ map={},
 va=P(...),
 va_flag=true
 }
-local ast=parse_block({@@EOF@@})
+local ast=parse_block({@@EOF@@},1)
 if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
 if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
@@ -2875,6 +2923,8 @@ end`;
       "dense-array-validation",
       "pre-parse-validation",
       "instruction-chain-digest",
+      "parser-control-flow-state-integrity",
+      "typed-block-entry-exit-validation",
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
       ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
@@ -2895,6 +2945,8 @@ end`;
       opcodeMapIntegrity: true,
       manifestValidation: true,
       instructionChainDigest: true,
+      controlFlowIntegrity: true,
+      typedParserBlockValidation: true,
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
