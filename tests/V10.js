@@ -140,3 +140,14 @@ return x`, { v2: true });
   assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true end"));
   assert.ok(result.source.includes("if not _vxc_v2c_check() then return end"));
 });
+
+
+test("VXC Per-Block Integrity validates groups of 16 payload cells", () => {
+  const result = exporter.exportLuau(
+    "local a='one' local b='two' local c='three' return a..b..c"
+  );
+  assert.match(result.source, /QB=16/);
+  assert.match(result.source, /guard:block-seal/);
+  assert.match(result.source, /guard:block-index/);
+  assert.match(result.source, /Q=\{/);
+});
