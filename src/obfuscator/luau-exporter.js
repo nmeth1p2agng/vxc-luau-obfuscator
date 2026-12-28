@@ -7,7 +7,6 @@ import {
   buildRenameMap,
   buildShieldPayload,
   buildTrapProtectionLua,
-  getTrapProtectionNames,
   computeWatermarkTag,
   normalizeProtection,
   transformLua
@@ -1262,6 +1261,8 @@ CH=${program.chainCheck}
 NONE=${ARG_NONE}`;
   }
 
+  payloadLua = `${payloadLua}\nT={}`;
+
   const errorPrefix = protectedMode
     ? `p${(program.salt % 0xfff).toString(16)}:`
     : "vxc:";
@@ -1272,30 +1273,12 @@ NONE=${ARG_NONE}`;
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
-  const trapNames = getTrapProtectionNames(program.salt);
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
   const completePrologueLua = trapProtectionLua
     ? `${prologueLua}\n${trapProtectionLua}`
     : prologueLua;
-
-  // Compatibility check validates only baseline Luau/Roblox runtime facilities.
-  // It deliberately does not fingerprint executor brands or inspect debugging tools.
-  const executorCheckLua = protectedMode && config.executorCheck
-    ? `local function _vxc_executor_check()
-if type(E)~="table" then return false end
-if type(pcall)~="function" or type(type)~="function" or type(pairs)~="function" or type(ipairs)~="function" then return false end
-if type(tostring)~="function" or type(tonumber)~="function" or type(select)~="function" or type(error)~="function" then return false end
-if type(math)~="table" or type(math.floor)~="function" then return false end
-if type(string)~="table" or type(string.byte)~="function" or type(string.sub)~="function" then return false end
-if type(table)~="table" or type(table.insert)~="function" or type(table.concat)~="function" then return false end
-return true
-end`
-    : "";
-  const executorCheckCall = protectedMode && config.executorCheck
-    ? 'if not _vxc_executor_check() then error("VXC: unsupported runtime environment",0) end'
-    : "";
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
@@ -1330,10 +1313,7 @@ end`
     }
   }
   if (protectedMode && config.trapProtection) {
-    guardCalls.push(`if ${trapNames.check} and not ${trapNames.check}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`);
-  }
-  if (protectedMode) {
-    guardCalls.push("if _vxc_modules_check then _vxc_modules_check() end");
+    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
   }
   const runGuardLua = guardCalls.join("\n");
 
@@ -1353,52 +1333,11 @@ end`
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (protectedMode && config.trapProtection) {
-    recheckParts.push(`if vcount%((SK%31)+43)==0 and ${trapNames.check} and not ${trapNames.check}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`);
-  }
-  if (protectedMode) {
-    recheckParts.push("if vcount%((SK%41)+53)==0 and _vxc_modules_check then _vxc_modules_check() end");
+    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
   }
   const recheckLua = recheckParts.join("\n");
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
-
-  const moduleGuardLua = protectedMode
-    ? `-- VXC modular runtime validation: each subsystem owns a narrow contract.
--- These checks complement check(); they do not claim to prevent runtime inspection.
-local function _vxc_mod_payload()
-if type(C)~="table" or type(D)~="table" or #D~=#C then B("module:payload") end
-if #C<=0 then B("module:payload-empty") end
-for i=1,#C do if type(C[i])~="table" then B("module:payload-shape") end end
-return true
-end
-local function _vxc_mod_instructions()
-if type(W)~="table" or type(R)~="table" or #W<=0 or #R~=#W then B("module:instructions") end
-return true
-end
-local function _vxc_mod_opcodes()
-if type(M)~="table" then B("module:opcodes") end
-local count=0
-for k,v in pairs(M) do
-if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 then B("module:opcode-entry") end
-count=count+1
-end
-if count~=63 then B("module:opcode-count") end
-return true
-end
-local function _vxc_mod_runtime()
-if not _armed or type(Z)~="number" or type(H)~="number" or type(SK)~="number" or type(NONE)~="number" then B("module:runtime") end
-if type(_tok_n)~="number" or type(_check_n)~="number" then B("module:runtime-state") end
-return true
-end
-local function _vxc_modules_check()
-_vxc_mod_payload()
-_vxc_mod_instructions()
-_vxc_mod_opcodes()
-_vxc_mod_runtime()
-return true
-end`
-    : "";
-
 
   const authBlock = onlineAuth
     ? `local VXC_AUTH_URL=@@AUTHURL@@
@@ -1479,13 +1418,11 @@ if E.game==nil and type(_G)=="table" and _G.game~=nil then
 E=_G
 end
 end
-@@EXECUTORCHECK@@
 local function vx_run(...)
-@@EXECUTORCHECK_CALL@@
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,MH,CH,NONE
+local Z,H,C,W,M,R,D,T,MH,CH,NONE
 local pc=1
 local K=0
 local SK=0
@@ -1498,6 +1435,7 @@ if type(W)=="table" then for i=1,#W do W[i]=0 end end
 if type(C)=="table" then for i=1,#C do C[i]={0} end end
 if type(R)=="table" then for i=1,#R do R[i]=0 end end
 if type(D)=="table" then for i=1,#D do D[i]=0 end end
+if type(T)=="table" then for k in pairs(T) do T[k]=nil end end
 if type(M)=="table" then for k in pairs(M) do M[k]=nil end end
 Z,H,MH,CH,SK=0,0,0,0,0
 K=0
@@ -1521,6 +1459,7 @@ end
 end
 if type(R)=="table" then for i=1,#R do R[i]=((R[i] or 0)+SK+i)%4294967296 end end
 if type(D)=="table" then for i=1,#D do D[i]=((D[i] or 0)+SK*3+i)%4294967296 end end
+T={}
 if type(M)=="table" then for k in pairs(M) do M[k]=((M[k] or 0)+1)%64 end end
 K=(K+SK+pc*13)%4294967296
 H=(H+SK)%32768
@@ -1578,14 +1517,18 @@ if _vxc_mark then _vxc_mark(41) end
 return ""
 end
 local raw=C[i]
-if raw==nil then B("cell") return "" end
+if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
 local key=u32(Z*i+2654435769)
 local out={}
 for j=1,#raw do
 key=u32(key*1664525+1013904223+(j-1))
 out[j]=string.char(bxor(raw[j],key%256))
 end
-return table.concat(out)
+local decoded=table.concat(out)
+-- Consume each payload cell once; keep only its integrity state, not ciphertext.
+C[i]={}
+T[i]=true
+return decoded
 end
 -- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
 -- Independent instruction, payload, and opcode-map validation lanes.
@@ -1605,7 +1548,7 @@ local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
-if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" then B("guard:tables") end
+if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" then B("guard:tables") end
 if #R~=n or #D~=#C then B("guard:manifest-size") end
 local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
@@ -1642,6 +1585,9 @@ if chain~=CH then B("guard:chain") end
 for i=1,#C do
 local raw=C[i]
 if type(raw)~="table" then B("guard:cell-shape") end
+if T[i] then
+if #raw~=0 then B("guard:cell-consumed") end
+else
 local digest=(Z+i*97+0x51ed)%4294967296
 for j=1,#raw do
 local b=raw[j]
@@ -1650,6 +1596,10 @@ digest=(digest*33+b+j*17)%4294967296
 end
 digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
+end
+end
+for k,v in pairs(T) do
+if type(k)~="number" or k%1~=0 or k<1 or k>#C or v~=true then B("guard:cell-state") end
 end
 for k in pairs(W) do
 if type(k)~="number" or k%1~=0 or k<1 or k>n then B("guard:word-index") end
@@ -1669,7 +1619,6 @@ if x~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 if K~=CH then B("hb:chain") end
 end
-@@MODULEGUARDS@@
 local vcount=0
 local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
@@ -2605,8 +2554,6 @@ end
   const body = fill(template, {
     PAYLOAD: payloadLua,
     PROLOGUE: completePrologueLua,
-    EXECUTORCHECK: executorCheckLua,
-    EXECUTORCHECK_CALL: executorCheckCall,
     AUTHBLOCK: onlineAuth
       ? fill(authBlock, {
           AUTHURL: luaQuote(onlineAuth.url),
@@ -2621,7 +2568,6 @@ end
     V2C_PERIODIC: v2CombinedPeriodicLua,
     V2POST: offlineV2 ? "if not _vxc_v2c_check() then return end" : "",
     RECHECK: recheckLua,
-    MODULEGUARDS: moduleGuardLua,
     MAKEHB: makeHeartbeatLua,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
@@ -2795,16 +2741,6 @@ end`;
     if (shieldConfig.trapProtection) {
       shieldLayers.push("vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity");
     }
-    shieldLayers.push(
-      "modular-payload-validation",
-      "modular-instruction-validation",
-      "modular-opcode-validation",
-      "modular-runtime-validation",
-      "modular-entry-and-periodic-coordination"
-    );
-    if (shieldConfig.executorCheck) {
-      shieldLayers.push("executor-runtime-compatibility-check");
-    }
     if (shieldConfig.antiHook) {
       shieldLayers.push("runtime-builtin-attestation");
     }
@@ -2891,8 +2827,6 @@ end`;
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
       trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
-      executorCheck: Boolean(shieldConfig.enabled && shieldConfig.executorCheck),
-      modularProtection: Boolean(shieldConfig.enabled),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
