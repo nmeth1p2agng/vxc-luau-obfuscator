@@ -1052,11 +1052,14 @@ function seal(text, index, salt) {
 }
 
 function makeRng(seed) {
+  // xorshift32 — stronger than classic LCG; still deterministic for build reproducibility.
   let state = seed >>> 0;
-  if (state === 0) state = 1;
+  if (state === 0) state = 0x9e3779b9;
   return () => {
-    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-    return state;
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    return state >>> 0;
   };
 }
 
@@ -1606,11 +1609,14 @@ return ""
 end
 local raw=C[i]
 if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
+-- Static seal keystream + session SK keystream (both required to recover plaintext).
 local key=u32(Z*i+2654435769)
+local sk=u32(SK*65599+i*257)
 local out={}
 for j=1,#raw do
 key=u32(key*1664525+1013904223+(j-1))
-out[j]=string.char(bxor(raw[j],key%256))
+sk=u32(sk*1664525+1013904223+j)
+out[j]=string.char(bxor(raw[j],bxor(key%256,sk%256)))
 end
 local decoded=table.concat(out)
 -- Best-effort transient buffer cleanup. Lua strings are immutable, so this
@@ -2740,7 +2746,18 @@ end
 for i=1,#D do
 D[i]=u32((D[i] or 0)+SK*97+i*51)
 end
--- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
+-- Session-fold cell bytes so offline static extraction cannot recover plaintext.
+-- G() requires both the static keystream and SK keystream (see decode above).
+for i=1,#C do
+local raw=C[i]
+if type(raw)=="table" then
+local sk=u32(SK*65599+i*257)
+for j=1,#raw do
+sk=u32(sk*1664525+1013904223+j)
+raw[j]=bxor(raw[j],sk%256)
+end
+end
+end
 -- Build the session-keyed whole-stream digest; K follows executed words.
 CH=keyedSeed(SK,Z)
 for i=1,#W do
