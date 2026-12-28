@@ -1315,6 +1315,9 @@ end`
   if (protectedMode && config.trapProtection) {
     guardCalls.push(`if ${trapNames.check} and not ${trapNames.check}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`);
   }
+  if (protectedMode) {
+    guardCalls.push("if _vxc_modules_check then _vxc_modules_check() end");
+  }
   const runGuardLua = guardCalls.join("\n");
 
   const recheckParts = [];
@@ -1335,9 +1338,50 @@ end`
   if (protectedMode && config.trapProtection) {
     recheckParts.push(`if vcount%((SK%31)+43)==0 and ${trapNames.check} and not ${trapNames.check}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`);
   }
+  if (protectedMode) {
+    recheckParts.push("if vcount%((SK%41)+53)==0 and _vxc_modules_check then _vxc_modules_check() end");
+  }
   const recheckLua = recheckParts.join("\n");
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
+
+  const moduleGuardLua = protectedMode
+    ? `-- VXC modular runtime validation: each subsystem owns a narrow contract.
+-- These checks complement check(); they do not claim to prevent runtime inspection.
+local function _vxc_mod_payload()
+if type(C)~="table" or type(D)~="table" or #D~=#C then B("module:payload") end
+if #C<=0 then B("module:payload-empty") end
+for i=1,#C do if type(C[i])~="table" then B("module:payload-shape") end end
+return true
+end
+local function _vxc_mod_instructions()
+if type(W)~="table" or type(R)~="table" or #W<=0 or #R~=#W then B("module:instructions") end
+return true
+end
+local function _vxc_mod_opcodes()
+if type(M)~="table" then B("module:opcodes") end
+local count=0
+for k,v in pairs(M) do
+if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 then B("module:opcode-entry") end
+count=count+1
+end
+if count~=63 then B("module:opcode-count") end
+return true
+end
+local function _vxc_mod_runtime()
+if not _armed or type(Z)~="number" or type(H)~="number" or type(SK)~="number" or type(NONE)~="number" then B("module:runtime") end
+if type(_tok_n)~="number" or type(_check_n)~="number" then B("module:runtime-state") end
+return true
+end
+local function _vxc_modules_check()
+_vxc_mod_payload()
+_vxc_mod_instructions()
+_vxc_mod_opcodes()
+_vxc_mod_runtime()
+return true
+end`
+    : "";
+
 
   const authBlock = onlineAuth
     ? `local VXC_AUTH_URL=@@AUTHURL@@
@@ -1606,6 +1650,7 @@ if x~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 if K~=CH then B("hb:chain") end
 end
+@@MODULEGUARDS@@
 local vcount=0
 local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
@@ -2555,6 +2600,7 @@ end
     V2C_PERIODIC: v2CombinedPeriodicLua,
     V2POST: offlineV2 ? "if not _vxc_v2c_check() then return end" : "",
     RECHECK: recheckLua,
+    MODULEGUARDS: moduleGuardLua,
     MAKEHB: makeHeartbeatLua,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
@@ -2728,6 +2774,13 @@ end`;
     if (shieldConfig.trapProtection) {
       shieldLayers.push("vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity");
     }
+    shieldLayers.push(
+      "modular-payload-validation",
+      "modular-instruction-validation",
+      "modular-opcode-validation",
+      "modular-runtime-validation",
+      "modular-entry-and-periodic-coordination"
+    );
     if (shieldConfig.antiHook) {
       shieldLayers.push("runtime-builtin-attestation");
     }
@@ -2814,6 +2867,7 @@ end`;
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
       trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
+      modularProtection: Boolean(shieldConfig.enabled),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
