@@ -212,3 +212,44 @@ return calculate(10)`);
   assert.equal(result.transforms.controlFlowIntegrity, true);
   assert.ok(result.guardLayers.includes("parser-control-flow-state-integrity"));
 });
+
+
+test("VXC String Exposure Reduction V2 clears transient decoder references and consumed bytes", () => {
+  const result = exporter.exportLuau("local message = 'temporary string buffer'\nreturn message");
+  const source = result.source;
+  assert.match(source, /local decoded=table\.concat\(out\)/);
+  assert.match(source, /for j=1,#out do out\[j\]=nil end/);
+  assert.match(source, /for j=1,#raw do raw\[j\]=0 end/);
+  assert.match(source, /C\[i\]=\{\}\s*T\[i\]=true/);
+  assert.equal(result.transforms.stringExposureReduction, true);
+  assert.ok(result.guardLayers.includes("transient-string-buffer-reference-cleanup"));
+});
+
+
+test("VXC Runtime Memory Integrity V1 validates core table identity and dense cardinality", () => {
+  const result = exporter.exportLuau("local value = {1, 2, 3}\nreturn value[2]");
+  const source = result.source;
+  assert.match(source, /local _mem_refs=\{C=C,W=W,R=R,D=D,Q=Q,M=M\}/);
+  assert.match(source, /local _mem_sizes=\{C=#C,W=#W,R=#R,D=#D,Q=#Q\}/);
+  assert.match(source, /guard:memory-reference/);
+  assert.match(source, /guard:memory-cardinality/);
+  assert.match(source, /guard:memory-hole/);
+  assert.match(source, /local function _mem_validate_table\(t,expected\)/);
+  assert.equal(result.transforms.runtimeMemoryIntegrity, true);
+  assert.ok(result.guardLayers.includes("runtime-memory-reference-integrity"));
+  assert.ok(result.guardLayers.includes("runtime-memory-dense-cardinality-validation"));
+});
+
+
+test("VXC Multi-Layer Integrity V3 binds opcode-map identity and independent manifest", () => {
+  const result = exporter.exportLuau("local value = 17\nreturn value");
+  const source = result.source;
+  assert.match(source, /local _mem_refs=\{C=C,W=W,R=R,D=D,Q=Q,M=M\}/);
+  assert.match(source, /local function _mem_map_fingerprint\(t\)/);
+  assert.match(source, /local _mem_map_count,_mem_map_sum=_mem_map_fingerprint\(M\)/);
+  assert.match(source, /guard:map-manifest/);
+  assert.match(source, /M~=_mem_refs\.M/);
+  assert.equal(result.transforms.multiLayerIntegrityV3, true);
+  assert.ok(result.guardLayers.includes("opcode-map-reference-integrity-v3"));
+  assert.ok(result.guardLayers.includes("cross-layer-opcode-map-manifest-v3"));
+});
