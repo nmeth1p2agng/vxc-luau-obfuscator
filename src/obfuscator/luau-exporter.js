@@ -1280,6 +1280,17 @@ local _vxc_corrupt`;
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
+  const v2CombinedCheckLua = offlineV2
+    ? `local function _vxc_v2c_check()
+  local coreOk=check()
+  local v2Ok=_vxc_v2_check()
+  if not coreOk or not v2Ok then _vxc_v2_failed=true return false end
+  return true
+end`
+    : "";
+  const v2CombinedPeriodicLua = offlineV2
+    ? "if not _vxc_v2c_check() then _vxc_v2_failed=true end"
+    : "check()";
 
   const guardCalls = [];
   if (protectedMode) {
@@ -1318,9 +1329,6 @@ local _vxc_corrupt`;
   }
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
-  }
-  if (offlineV2) {
-    recheckParts.push("if vcount%((Z%11)+37)==0 and not _vxc_v2_check() then _vxc_v2_failed=true end");
   }
   if (protectedMode && config.trapProtection) {
     recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
@@ -1584,7 +1592,9 @@ end
 for k in pairs(C) do
 if type(k)~="number" or k%1~=0 or k<1 or k>#C then B("guard:cell-index") end
 end
+return true
 end
+@@V2C_CHECK@@
 local function heartbeat()
 if not _armed then return end
 local n=#W
@@ -1600,7 +1610,7 @@ local function periodic_recheck()
 heartbeat()
 vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
-check()
+@@V2C_PERIODIC@@
 -- Re-roll interval so guard cadence is not a stable signature.
 RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%29)+17
 end
@@ -2539,7 +2549,9 @@ end
     AUTHGATE: authGateLua,
     RUNGUARD: runGuardLua,
     V2BLOCK: v2RuntimeLua,
-    V2POST: offlineV2 ? "if not _vxc_v2_check() then return end" : "",
+    V2C_CHECK: v2CombinedCheckLua,
+    V2C_PERIODIC: v2CombinedPeriodicLua,
+    V2POST: offlineV2 ? "if not _vxc_v2c_check() then return end" : "",
     RECHECK: recheckLua,
     MAKEHB: makeHeartbeatLua,
     ARGNONE: ARG_NONE,
