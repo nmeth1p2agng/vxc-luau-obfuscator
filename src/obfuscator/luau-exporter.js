@@ -1040,8 +1040,7 @@ function chainStep(chain, pop, arg, index, salt) {
   return x;
 }
 
-function seal(text, index, salt) {
-  const bytes = Buffer.from(text, "utf8");
+function sealBytes(bytes, index, salt) {
   let key = u32(salt * index + 2654435769);
   const out = [];
   for (let j = 0; j < bytes.length; j++) {
@@ -1049,6 +1048,54 @@ function seal(text, index, salt) {
     out.push(bytes[j] ^ (key % 256));
   }
   return out;
+}
+
+function seal(text, index, salt) {
+  return sealBytes(Buffer.from(text, "utf8"), index, salt);
+}
+
+/** Split payload into 2–6 random chunks so no full string sits in one cell. */
+function splitPayload(text, rng) {
+  const bytes = Buffer.from(String(text), "utf8");
+  if (bytes.length <= 1) return [bytes];
+  const chunks = [];
+  let i = 0;
+  while (i < bytes.length) {
+    const remain = bytes.length - i;
+    let sz;
+    if (remain <= 2) sz = remain;
+    else {
+      const maxSz = Math.min(5, remain);
+      sz = 1 + (rng() % maxSz);
+    }
+    chunks.push(Buffer.from(bytes.subarray(i, i + sz)));
+    i += sz;
+  }
+  if (chunks.length === 1 && bytes.length > 2) {
+    const mid = 1 + (rng() % (bytes.length - 1));
+    return [Buffer.from(bytes.subarray(0, mid)), Buffer.from(bytes.subarray(mid))];
+  }
+  // Cap extreme fragmentation
+  if (chunks.length > 6) {
+    const merged = [];
+    const group = Math.ceil(chunks.length / 6);
+    for (let g = 0; g < chunks.length; g += group) {
+      merged.push(Buffer.concat(chunks.slice(g, g + group)));
+    }
+    return merged;
+  }
+  return chunks;
+}
+
+/** Recipe: [min_pc:u16 LE][n:u8][idx1:u16 LE]...[idxN:u16 LE] */
+function encodeRecipe(minPc, cellIndices) {
+  const buf = Buffer.alloc(2 + 1 + cellIndices.length * 2);
+  buf.writeUInt16LE(Math.min(minPc, 65535) >>> 0, 0);
+  buf[2] = cellIndices.length & 0xff;
+  for (let i = 0; i < cellIndices.length; i++) {
+    buf.writeUInt16LE(cellIndices[i] & 0xffff, 3 + i * 2);
+  }
+  return buf;
 }
 
 function makeRng(seed) {
@@ -1070,6 +1117,8 @@ function buildProgram(tokens, seed) {
   const cells = [];
   const significant = tokens.filter((token) => token.type !== "eof");
 
+  // Collect payloads with fragmentation + recipes. Cell table is shuffled later.
+  const pending = []; // { semantic, recipeMinPc, chunks: Buffer[], isPlain: bool }
   for (let index = 0; index < significant.length; index++) {
     const token = significant[index];
     const semantic = tokenSemantic(token);
@@ -1077,13 +1126,79 @@ function buildProgram(tokens, seed) {
       throw new SyntaxError(`Unknown token '${token.value}'`);
     }
     const payload = tokenPayload(token);
-    let arg = ARG_NONE;
     if (payload !== null) {
-      cells.push(seal(payload, cells.length + 1, salt));
-      arg = cells.length;
+      const chunks = splitPayload(payload, rng);
+      pending.push({ semantic, recipeMinPc: index, chunks });
+    } else {
+      pending.push({ semantic, recipeMinPc: 0, chunks: null });
     }
+  }
+
+  // Allocate fragment cells first (placeholders), then recipe cells, then shuffle.
+  const fragmentEntries = []; // { bytes, owner }
+  const recipePlans = []; // { minPc, fragmentLocalIds: number[], wordIndex }
+  for (let wi = 0; wi < pending.length; wi++) {
+    const item = pending[wi];
+    if (!item.chunks) {
+      words.push(null);
+      words[wi] = { semantic: item.semantic, arg: ARG_NONE };
+      continue;
+    }
+    const fragIds = [];
+    for (const chunk of item.chunks) {
+      fragIds.push(fragmentEntries.length);
+      fragmentEntries.push({ bytes: chunk });
+    }
+    recipePlans.push({ minPc: item.recipeMinPc, fragIds, wordIndex: wi });
     words.push(null);
-    words[index] = { semantic, arg };
+    words[wi] = { semantic: item.semantic, arg: -1 }; // filled after shuffle
+  }
+
+  // Build raw cell list: fragments then recipes (pre-shuffle order)
+  const rawCells = []; // { kind: 'frag'|'recipe', bytes: Buffer, plan?: ... }
+  for (const fr of fragmentEntries) {
+    rawCells.push({ kind: "frag", bytes: fr.bytes });
+  }
+  const recipeCellLocal = []; // index into rawCells for each recipePlan
+  for (const plan of recipePlans) {
+    recipeCellLocal.push(rawCells.length);
+    // placeholder bytes; real recipe rewritten after shuffle remap
+    rawCells.push({ kind: "recipe", bytes: Buffer.alloc(3), plan });
+  }
+
+  // Fisher–Yates shuffle cell order
+  const order = Array.from({ length: rawCells.length }, (_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = rng() % (i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  const oldToNew = new Array(rawCells.length);
+  order.forEach((oldIdx, newIdx) => {
+    oldToNew[oldIdx] = newIdx + 1; // 1-based cell indices
+  });
+
+  // Materialize sealed cells in shuffled order
+  for (let newIdx = 0; newIdx < order.length; newIdx++) {
+    const oldIdx = order[newIdx];
+    const entry = rawCells[oldIdx];
+    const cellIndex = newIdx + 1;
+    if (entry.kind === "frag") {
+      cells.push(sealBytes(entry.bytes, cellIndex, salt));
+    } else {
+      // remap fragment ids to shuffled 1-based indices
+      const plan = entry.plan;
+      const mapped = plan.fragIds.map((fid) => oldToNew[fid]);
+      const recipeBuf = encodeRecipe(plan.minPc, mapped);
+      cells.push(sealBytes(recipeBuf, cellIndex, salt));
+      words[plan.wordIndex].arg = cellIndex; // point word at recipe cell
+    }
+  }
+
+  // Sanity: every non-NONE arg must be set
+  for (let wi = 0; wi < words.length; wi++) {
+    if (words[wi].arg === -1) {
+      throw new Error("Recipe arg was not assigned after shuffle");
+    }
   }
 
   const pops = [];
@@ -1601,32 +1716,55 @@ end
 @@PAYLOAD@@
 K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
-local function G(i)
-if not _armed then
-_corrupt()
-if _vxc_mark then _vxc_mark(41) end
-return ""
-end
+-- Decrypt one sealed cell (static keystream + SK keystream).
+local function _dec_cell(i)
 local raw=C[i]
-if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
--- Static seal keystream + session SK keystream (both required to recover plaintext).
+if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return nil end
 local key=u32(Z*i+2654435769)
 local sk=u32(SK*65599+i*257)
 local out={}
 for j=1,#raw do
 key=u32(key*1664525+1013904223+(j-1))
 sk=u32(sk*1664525+1013904223+j)
-out[j]=string.char(bxor(raw[j],bxor(key%256,sk%256)))
+out[j]=bxor(raw[j],bxor(key%256,sk%256))
 end
-local decoded=table.concat(out)
--- Best-effort transient buffer cleanup. Lua strings are immutable, so this
--- releases references but cannot securely erase the returned plaintext string.
-for j=1,#out do out[j]=nil end
 for j=1,#raw do raw[j]=0 end
--- Consume each payload cell once; retain neither its byte table nor fragments.
 C[i]={}
 T[i]=true
-return decoded
+return out
+end
+-- G(i): recipe cell → progress gate → assemble fragments (lazy computed string).
+local function G(i)
+if not _armed then
+_corrupt()
+if _vxc_mark then _vxc_mark(41) end
+return ""
+end
+local recipe=_dec_cell(i)
+if recipe==nil or #recipe<3 then B("recipe") return "" end
+local min_pc=recipe[1]+recipe[2]*256
+local nchunks=recipe[3]
+if nchunks<1 or nchunks>32 then B("recipe-n") return "" end
+if #recipe<3+nchunks*2 then B("recipe-len") return "" end
+-- Progress gate: cannot materialize string before its first-use instruction window.
+if type(_tok_n)=="number" and _tok_n<min_pc then
+B("progress-gate")
+return ""
+end
+local parts={}
+for c=1,nchunks do
+local lo=recipe[3+(c-1)*2+1]
+local hi=recipe[3+(c-1)*2+2]
+local idx=lo+hi*256
+local frag=_dec_cell(idx)
+if frag==nil then B("frag") return "" end
+local chars={}
+for j=1,#frag do chars[j]=string.char(frag[j]) end
+parts[c]=table.concat(chars)
+for j=1,#frag do frag[j]=nil end
+end
+for j=1,#recipe do recipe[j]=nil end
+return table.concat(parts)
 end
 -- VXC Runtime Memory Integrity V1.
 -- Keep private references and expected dense-array sizes for core VM storage.
