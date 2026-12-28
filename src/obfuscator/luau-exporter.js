@@ -1604,7 +1604,8 @@ local mac=w%32768
 local t=math.floor(w/32768)
 local a=t%262144
 local pop=math.floor(t/262144)
-if M[pop]==nil then B("guard:opcode") end
+local semantic=M[pop]
+if type(semantic)~="number" or semantic%1~=0 or semantic<1 or semantic>63 then B("guard:opcode") end
 if a~=NONE and (a<1 or a>#C or a%1~=0) then B("guard:operand") end
 local expected=(Z+(i-1)*131+pop*17+a*3)%32768
 expected=(expected*33+7)%32768
@@ -1695,6 +1696,30 @@ local parse_block,parse_stat,parse_expr,parse_explist
 local parse_name,parse_funcbody,parse_prefix,apply_suffix
 local parse_args,parse_table,parse_ifexp,parse_atom
 local SELF=string.char(115,101,108,102)
+-- VXC Instruction Validation V3: validate the complete decoded word before
+-- changing the VM cursor, execution chain, or consuming a payload cell.
+local function _instruction_check(w,index)
+if type(index)~="number" or index%1~=0 or index<1 or index>#W then B("guard:instruction-index") return nil,nil end
+if type(w)~="number" or w~=w or w<0 or w%1~=0 then B("guard:instruction-word") return nil,nil end
+local mac=w%32768
+local t=(w-mac)/32768
+local a=t%262144
+local pop=(t-a)/262144
+if pop%1~=0 or pop<1 or pop>4000 then B("guard:opcode-range") return nil,nil end
+local semantic=M[pop]
+if type(semantic)~="number" or semantic%1~=0 or semantic<1 or semantic>63 then B("guard:opcode-semantic") return nil,nil end
+if a~=NONE and (a%1~=0 or a<1 or a>#C) then B("guard:operand-range") return nil,nil end
+local expected=(Z+(index-1)*131+pop*17+a*3)%32768
+expected=(expected*33+7)%32768
+if mac~=expected then B("guard:instruction-mac") return nil,nil end
+local secondary=(Z+(index-1)*65599+pop*257+a*17)%4294967296
+secondary=(secondary*33+17)%4294967296
+secondary=(secondary*33+(index-1)+29)%4294967296
+secondary=u32(secondary+SK*65599+index*257)
+if R[index]~=secondary then B("guard:instruction-seal") return nil,nil end
+if a~=NONE and T[a] then B("guard:operand-consumed") return nil,nil end
+return semantic,a,pop
+end
 read_tok=function()
 if not _armed then
 _corrupt()
@@ -1718,16 +1743,9 @@ _state_commit()
 return @@EOF@@,NONE,nil
 end
 local w=W[pc]
-local mac=w%32768
-local t=(w-mac)/32768
-local a=t%262144
-local pop=(t-a)/262144
+local s,a,pop=_instruction_check(w,pc)
+if s==nil then return @@EOF@@,NONE,nil end
 local idx=pc-1
-local x=(Z+idx*131+pop*17+a*3)%32768
-x=(x*33+7)%32768
-if x~=mac then B("mac") end
-local s=M[pop]
-if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
 pc=pc+1
 _state_commit()
