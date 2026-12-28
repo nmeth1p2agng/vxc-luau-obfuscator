@@ -1,5 +1,6 @@
 import {
   createHash,
+  createHmac,
   timingSafeEqual
 } from "node:crypto";
 
@@ -12,10 +13,31 @@ const SUPPORTED_PACKAGE_VERSIONS = new Set([
 ]);
 
 const MAX_DATA_LENGTH = 1_500_000;
+const AUTH_ALGORITHM = "HMAC-SHA-256";
+const AUTH_DOMAIN = "VXC-PACK-1|PACKAGE-AUTH|";
 
 function calculateChecksum(data) {
   return createHash("sha256")
     .update(data, "utf8")
+    .digest("hex");
+}
+
+function getAuthSecret() {
+  const secret = process.env.VXC_PACKAGE_AUTH_SECRET;
+  if (typeof secret !== "string" || Buffer.byteLength(secret, "utf8") < 32) {
+    if (process.env.VXC_REQUIRE_PACKAGE_HMAC === "1") {
+      throw new Error(
+        "VXC_PACKAGE_AUTH_SECRET must contain at least 32 UTF-8 bytes when package HMAC is required."
+      );
+    }
+    return null;
+  }
+  return secret;
+}
+
+function calculateAuthTag(format, version, data, secret) {
+  return createHmac("sha256", secret)
+    .update(`${AUTH_DOMAIN}${format}|${version}|${data}`, "utf8")
     .digest("hex");
 }
 
@@ -40,12 +62,25 @@ export function createPackage({ format, data }) {
 
   validateData(data);
 
-  return {
+  const version = VXC_PACKAGE_VERSION;
+  const pkg = {
     format,
-    version: VXC_PACKAGE_VERSION,
+    version,
     checksum: calculateChecksum(data),
     data
   };
+
+  // HMAC is generated only on trusted Node.js/server environments. The key
+  // is never embedded in the package or exported Luau source.
+  const secret = getAuthSecret();
+  if (secret) {
+    pkg.auth = {
+      algorithm: AUTH_ALGORITHM,
+      tag: calculateAuthTag(format, version, data, secret)
+    };
+  }
+
+  return pkg;
 }
 
 export function verifyPackage(pkg) {
@@ -57,7 +92,8 @@ export function verifyPackage(pkg) {
     format,
     version,
     checksum,
-    data
+    data,
+    auth
   } = pkg;
 
   if (format !== VXC_PACKAGE_FORMAT) {
@@ -78,17 +114,50 @@ export function verifyPackage(pkg) {
   }
 
   const expectedBytes = Buffer.from(checksum, "hex");
-
-  const actualBytes = Buffer.from(
-    calculateChecksum(data),
-    "hex"
-  );
+  const actualBytes = Buffer.from(calculateChecksum(data), "hex");
 
   if (
     expectedBytes.length !== actualBytes.length ||
     !timingSafeEqual(expectedBytes, actualBytes)
   ) {
     throw new Error("Package checksum mismatch.");
+  }
+
+  const requireHmac = process.env.VXC_REQUIRE_PACKAGE_HMAC === "1";
+  if (!auth) {
+    if (requireHmac) {
+      throw new Error("Package HMAC is required but missing.");
+    }
+    return pkg; // Backward-compatible legacy package path.
+  }
+
+  if (
+    !auth ||
+    typeof auth !== "object" ||
+    Array.isArray(auth) ||
+    auth.algorithm !== AUTH_ALGORITHM ||
+    typeof auth.tag !== "string" ||
+    !/^[a-f0-9]{64}$/.test(auth.tag)
+  ) {
+    throw new Error("Invalid package authentication metadata.");
+  }
+
+  const secret = getAuthSecret();
+  if (!secret) {
+    throw new Error("Package is authenticated but VXC_PACKAGE_AUTH_SECRET is unavailable.");
+  }
+
+  const expectedTag = Buffer.from(
+    calculateAuthTag(format, version, data, secret),
+    "hex"
+  );
+  const actualTag = Buffer.from(auth.tag, "hex");
+
+  if (
+    expectedTag.length !== actualTag.length ||
+    !timingSafeEqual(expectedTag, actualTag)
+  ) {
+    throw new Error("Package authentication failed.");
   }
 
   return pkg;
