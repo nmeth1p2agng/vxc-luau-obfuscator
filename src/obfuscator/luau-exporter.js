@@ -7,6 +7,7 @@ import {
   buildRenameMap,
   buildShieldPayload,
   buildTrapProtectionLua,
+  getTrapProtectionNames,
   computeWatermarkTag,
   normalizeProtection,
   transformLua
@@ -1290,12 +1291,27 @@ NONE=${ARG_NONE}`;
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
+  const executorCompatibilityLua = protectedMode && config.executorCheck
+    ? `local function _vxc_executor_check()
+-- Check required language primitives only; optional executor APIs are not requirements.
+if type(type)~="function" or type(pcall)~="function" or
+type(pairs)~="function" or type(ipairs)~="function" or
+type(error)~="function" or type(tostring)~="function" or
+type(table)~="table" or type(string)~="table" or type(math)~="table" then
+error("VXC: unsupported runtime environment",0)
+end
+if type(table.concat)~="function" or type(string.byte)~="function" or
+type(string.char)~="function" or type(math.floor)~="function" then
+error("VXC: unsupported runtime environment",0)
+end
+return true
+end`
+    : "";
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
-  const completePrologueLua = trapProtectionLua
-    ? `${prologueLua}\n${trapProtectionLua}`
-    : prologueLua;
+  const completePrologueLua = [prologueLua, executorCompatibilityLua, trapProtectionLua]
+    .filter(Boolean).join("\n");
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
@@ -1313,6 +1329,8 @@ end`
 
   const guardCalls = [];
   if (protectedMode) {
+    guardCalls.push("_vxc_modules_check()");
+    if (config.executorCheck) guardCalls.push('if not _vxc_executor_check or not _vxc_executor_check() then error("VXC: unsupported runtime environment",0) end');
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.antiDebug) {
       // Full env suite at run entry: debug + timing + NaN + GUID + env-log
@@ -1330,11 +1348,15 @@ end`
     }
   }
   if (protectedMode && config.trapProtection) {
-    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
+    const trapCheckName = getTrapProtectionNames(program.salt).check;
+    guardCalls.push(`if not ${trapCheckName} or not ${trapCheckName}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`);
   }
   const runGuardLua = guardCalls.join("\n");
 
   const recheckParts = [];
+  if (protectedMode) {
+    recheckParts.push("if vcount%((SK%29)+37)==0 then _vxc_modules_check() end");
+  }
   if (protectedMode && config.antiHook) {
     recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
   }
@@ -1350,11 +1372,39 @@ end`
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (protectedMode && config.trapProtection) {
-    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
+    const trapCheckName = getTrapProtectionNames(program.salt).check;
+    recheckParts.push(`if vcount%((SK%31)+43)==0 and not ${trapCheckName}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`);
   }
   const recheckLua = recheckParts.join("\n");
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
+  const modularRuntimeLua = protectedMode ? `local function _vxc_modules_check()
+local function _payload()
+if type(C)~="table" or type(D)~="table" or type(Q)~="table" then B("module:payload") end
+return true
+end
+local function _instructions()
+if type(W)~="table" or type(R)~="table" or #W~=#R then B("module:instructions") end
+return true
+end
+local function _opcodes()
+if type(M)~="table" then B("module:opcodes") end
+local n=0
+for k,v in pairs(M) do
+if type(k)~="number" or type(v)~="number" then B("module:opcodes") end
+n=n+1
+end
+if n~=63 then B("module:opcodes") end
+return true
+end
+local function _runtime()
+if type(T)~="table" or type(QB)~="number" or QB<1 then B("module:runtime") end
+return true
+end
+_payload(); _instructions(); _opcodes(); _runtime()
+return true
+end
+` : "";
 
   const authBlock = onlineAuth
     ? `local VXC_AUTH_URL=@@AUTHURL@@
@@ -1724,6 +1774,7 @@ end
 return true
 end
 @@V2C_CHECK@@
+@@MODULECHECK@@
 local function heartbeat()
 if not _armed then return end
 local n=#W
@@ -2753,6 +2804,7 @@ end
     V2POST: offlineV2 ? "if not _vxc_v2c_check() then return end" : "",
     RECHECK: recheckLua,
     MAKEHB: makeHeartbeatLua,
+    MODULECHECK: modularRuntimeLua,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
     AUTHURL: luaQuote(onlineAuth?.url || ""),
@@ -2991,6 +3043,9 @@ end`;
       "runtime-memory-dense-cardinality-validation",
       "opcode-map-reference-integrity-v3",
       "cross-layer-opcode-map-manifest-v3",
+      ...(shieldConfig.enabled && shieldConfig.executorCheck ? ["executor-runtime-compatibility-check"] : []),
+      ...(shieldConfig.enabled && shieldConfig.trapProtection ? ["vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity"] : []),
+      ...(shieldConfig.enabled ? ["modular-payload-validation", "modular-instruction-validation", "modular-opcode-validation", "modular-runtime-validation", "modular-entry-and-periodic-coordination"] : []),
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
       ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
@@ -3016,6 +3071,9 @@ end`;
       stringExposureReduction: true,
       runtimeMemoryIntegrity: true,
       multiLayerIntegrityV3: true,
+      executorCheck: Boolean(shieldConfig.enabled && shieldConfig.executorCheck),
+      trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
+      modularProtection: Boolean(shieldConfig.enabled),
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
