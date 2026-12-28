@@ -153,6 +153,21 @@ test("VXC Per-Block Integrity validates groups of 16 payload cells", () => {
 });
 
 
+test("VXC Instruction Validation V3 checks bounds, opcode semantics, operands, MAC and secondary seal before advancing", () => {
+  const result = exporter.exportLuau("local value = 'instruction-check'\nreturn value");
+  const source = result.source;
+  assert.match(source, /local function _instruction_check\(w,index\)/);
+  assert.match(source, /guard:instruction-index/);
+  assert.match(source, /guard:opcode-range/);
+  assert.match(source, /guard:opcode-semantic/);
+  assert.match(source, /guard:operand-range/);
+  assert.match(source, /guard:instruction-mac/);
+  assert.match(source, /guard:instruction-seal/);
+  assert.match(source, /guard:operand-consumed/);
+  assert.match(source, /local s,a,pop=_instruction_check\(w,pc\)/);
+  assert.ok(source.indexOf("local s,a,pop=_instruction_check(w,pc)") < source.indexOf("K=keyedStep(K,SK,pop,a,idx)"));
+});
+
 test("VXC Runtime State Integrity seals VM cursor and chain state", () => {
   const result = exporter.exportLuau("local value = 7\nreturn value");
   const source = result.source;
