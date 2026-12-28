@@ -1001,6 +1001,18 @@ function cellSeal(bytes, index, salt) {
   return x;
 }
 
+// Group the per-cell seals into independently checked blocks. This adds a
+// second integrity lane without changing the VM instruction or payload format.
+function blockSeal(cellChecks, blockIndex, salt, blockSize = 16) {
+  const start = blockIndex * blockSize;
+  const end = Math.min(start + blockSize, cellChecks.length);
+  let x = (salt + (blockIndex + 1) * 193 + 0x71a92) % 4294967296;
+  for (let i = start; i < end; i++) {
+    x = (x * 33 + cellChecks[i] * 17 + (i + 1) * 31) % 4294967296;
+  }
+  return x;
+}
+
 function mapSeal(map) {
   let x = 0;
   for (const key of Object.keys(map).map(Number).sort((a, b) => a - b)) {
@@ -1261,7 +1273,12 @@ CH=${program.chainCheck}
 NONE=${ARG_NONE}`;
   }
 
-  payloadLua = `${payloadLua}\nT={}`;
+  const blockSize = 16;
+  const blockChecks = Array.from(
+    { length: Math.ceil(program.cellChecks.length / blockSize) },
+    (_, index) => blockSeal(program.cellChecks, index, program.salt, blockSize)
+  );
+  payloadLua = `${payloadLua}\nQ={${blockChecks.join(",")}}\nQB=${blockSize}\nT={}`;
 
   const errorPrefix = protectedMode
     ? `p${(program.salt % 0xfff).toString(16)}:`
@@ -1548,8 +1565,8 @@ local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
-if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" then B("guard:tables") end
-if #R~=n or #D~=#C then B("guard:manifest-size") end
+if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" or type(Q)~="table" or QB~=16 then B("guard:tables") end
+if #R~=n or #D~=#C or #Q~=math.ceil(#D/QB) then B("guard:manifest-size") end
 local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
 if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 or v<1 or v>63 or mapSeen[v] then B("guard:map-entry") end
@@ -1597,6 +1614,21 @@ end
 digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
 end
+end
+-- Verify independent 16-cell blocks against the original per-cell seals.
+-- D is session-folded at arm, so reverse that fold before hashing each block.
+for block=1,#Q do
+local first=(block-1)*QB+1
+local last=math.min(first+QB-1,#D)
+local digest=(Z+block*193+0x71a92)%4294967296
+for i=first,last do
+local base=u32(D[i]-SK*97-i*51)
+digest=(digest*33+base*17+i*31)%4294967296
+end
+if Q[block]~=digest then B("guard:block-seal") end
+end
+for k,v in pairs(Q) do
+if type(k)~="number" or k%1~=0 or k<1 or k>#Q then B("guard:block-index") end
 end
 for k,v in pairs(T) do
 if type(k)~="number" or k%1~=0 or k<1 or k>#C or v~=true then B("guard:cell-state") end
