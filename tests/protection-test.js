@@ -69,6 +69,29 @@ test("normalizeProtection applies presets", () => {
 });
 
 
+test("VXC Trap Protection is enabled by default and can be explicitly disabled", () => {
+  const standard = normalizeProtection({ preset: "standard" });
+  assert.equal(standard.trapProtection, true);
+  const disabled = normalizeProtection({ preset: "standard", trapProtection: false });
+  assert.equal(disabled.trapProtection, false);
+});
+
+test("VXC Trap Protection emits independent canary checks at entry and during VM rechecks", () => {
+  const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.equal(enabled.transforms.trapProtection, true);
+  assert.ok(enabled.guardLayers.includes("vxc-trap-static-canary"));
+  assert.ok(enabled.guardLayers.includes("vxc-trap-function-reference"));
+  assert.ok(enabled.guardLayers.includes("vxc-trap-periodic-integrity"));
+  assert.ok(enabled.source.includes("VXC trap integrity validation failed"));
+  assert.ok(enabled.source.includes("_vxc_trap_check"));
+
+  const disabled = exportLuau(SAMPLE, {
+    protection: { preset: "standard", trapProtection: false }
+  });
+  assert.equal(disabled.transforms.trapProtection, false);
+  assert.equal(disabled.source.includes("VXC trap integrity validation failed"), false);
+});
+
 test("soft presets omit optional auto-kick runtime while strict preserves it", () => {
   const light = buildPrologueLua(normalizeProtection({ preset: "light" }), "vxc:");
   const standard = buildPrologueLua(normalizeProtection({ preset: "standard" }), "vxc:");
@@ -313,6 +336,15 @@ test("export API rejects invalid protection options", () => {
   const bad = invokeHandler({ code: SAMPLE, protection: { preset: "bogus" } });
   assert.equal(bad.statusCode, 400);
   assert.equal(bad.payload.success, false);
+});
+
+test("export API accepts top-level trapProtection option", () => {
+  const enabled = invokeHandler({ code: SAMPLE, trapProtection: true });
+  assert.equal(enabled.statusCode, 200);
+  assert.equal(enabled.payload.transforms.trapProtection, true);
+  const disabled = invokeHandler({ code: SAMPLE, trapProtection: false });
+  assert.equal(disabled.statusCode, 200);
+  assert.equal(disabled.payload.transforms.trapProtection, false);
 });
 
 test("export API enables offline V2 from a top-level flag", () => {
