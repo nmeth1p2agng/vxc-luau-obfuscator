@@ -426,8 +426,28 @@ function luaStringLiteral(value) {
  * not an anti-analysis guarantee and not a substitute for payload MACs.
  * The expected digest is generated at build time and checked in fixed order.
  */
+export function getTrapProtectionNames(seed = 1) {
+  const base = (Number(seed) >>> 0) || 1;
+  let state = base ^ 0x6d2b79f5;
+  const next = () => {
+    state = (Math.imul(state ^ (state >>> 15), 1 | state) + 0x6d2b79f5) >>> 0;
+    state ^= state + Math.imul(state ^ (state >>> 7), 61 | state);
+    return (state ^ (state >>> 14)) >>> 0;
+  };
+  const ids = Array.from({ length: 8 }, () => `_q${next().toString(36)}`);
+  return {
+    check: ids[0], data: ids[1], expected: ids[2], seed: ids[3],
+    probe: ids[4], probeRef: ids[5], hash: ids[6], value: ids[7]
+  };
+}
+
+/**
+ * Local integrity tripwire. This is not an anti-analysis guarantee
+ * and does not replace payload authentication.
+ */
 export function buildTrapProtectionLua(seed = 1) {
   const base = (Number(seed) >>> 0) || 1;
+  const n = getTrapProtectionNames(base);
   const values = Array.from({ length: 6 }, (_, i) =>
     (Math.imul(base ^ (0x45d9f3b + i * 0x1021), 0x27d4eb2d) >>> 0) % 65521
   );
@@ -436,23 +456,23 @@ export function buildTrapProtectionLua(seed = 1) {
     digest = (digest * 33 + values[i] + i + 1) % 4294967296;
   }
   const expectedProbe = ((base % 997) * 17 + 29) % 65521;
-  return `local _vxc_trap_check
+  return `local ${n.check}
  do
- local _trap_data={${values.join(",")}}
- local _trap_expected=${digest}
- local _trap_seed=${base}
- local function _trap_probe(x) return (x*17+29)%65521 end
- local _trap_probe_ref=_trap_probe
- _vxc_trap_check=function()
- if type(_trap_data)~="table" or #_trap_data~=6 then return false end
- local h=(_trap_seed%4294967296+0x71a92)%4294967296
+ local ${n.data}={${values.join(",")}}
+ local ${n.expected}=${digest}
+ local ${n.seed}=${base}
+ local function ${n.probe}(x) return (x*17+29)%65521 end
+ local ${n.probeRef}=${n.probe}
+ ${n.check}=function()
+ if type(${n.data})~="table" or #${n.data}~=6 then return false end
+ local ${n.hash}=(${n.seed}%4294967296+0x71a92)%4294967296
  for i=1,6 do
- local v=_trap_data[i]
- if type(v)~="number" or v%1~=0 then return false end
- h=(h*33+v+i)%4294967296
+ local ${n.value}=${n.data}[i]
+ if type(${n.value})~="number" or ${n.value}%1~=0 then return false end
+ ${n.hash}=(${n.hash}*33+${n.value}+i)%4294967296
  end
- if h~=_trap_expected then return false end
- if _trap_probe~=_trap_probe_ref or _trap_probe(_trap_seed%997)~=${expectedProbe} then return false end
+ if ${n.hash}~=${n.expected} then return false end
+ if ${n.probe}~=${n.probeRef} or ${n.probe}(${n.seed}%997)~=${expectedProbe} then return false end
  return true
  end
  end`;
