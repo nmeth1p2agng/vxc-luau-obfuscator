@@ -6,6 +6,7 @@ const PROTECTION_KEYS = [
   "antiDump",
   "antiDecompile",
   "trapProtection",
+  "executorCheck",
   "antiHook",
   "antiDebug",
   "randomizeNames",
