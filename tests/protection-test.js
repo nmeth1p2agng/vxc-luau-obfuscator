@@ -87,6 +87,26 @@ test("VXC trap identifiers are seed-derived, repeatable, and distinct", () => {
   for (const name of Object.values(first)) assert.match(name, /^_q[a-z0-9]+$/);
 });
 
+test("VXC modular protection emits independent subsystem validators", () => {
+  const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.equal(enabled.transforms.modularProtection, true);
+  for (const layer of [
+    "modular-payload-validation",
+    "modular-instruction-validation",
+    "modular-opcode-validation",
+    "modular-runtime-validation",
+    "modular-entry-and-periodic-coordination"
+  ]) assert.ok(enabled.guardLayers.includes(layer));
+  for (const marker of [
+    "module:payload", "module:instructions", "module:opcodes",
+    "module:runtime", "_vxc_modules_check"
+  ]) assert.ok(enabled.source.includes(marker));
+
+  const disabled = exportLuau(SAMPLE, { protection: false });
+  assert.equal(disabled.transforms.modularProtection, false);
+  assert.equal(disabled.source.includes("module:payload"), false);
+});
+
 test("VXC Trap Protection emits independent canary checks at entry and during VM rechecks", () => {
   const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
   assert.equal(enabled.transforms.trapProtection, true);
