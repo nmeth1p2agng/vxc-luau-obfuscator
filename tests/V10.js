@@ -102,6 +102,14 @@ test("V10 compiles bounded startup diagnostics into the same obfuscated VM paylo
 });
 
 
+test("VXC Progressive Payload Decoding consumes each sealed cell once", () => {
+  const result = exporter.exportLuau("local message = 'progressive payload'\nreturn message");
+  assert.match(result.source, /local Z,H,C,W,M,R,D,T,MH,CH,NONE/);
+  assert.match(result.source, /C\[i\]=\{\}\s*T\[i\]=true/);
+  assert.match(result.source, /guard:cell-consumed/);
+  assert.match(result.source, /guard:cell-state/);
+});
+
 test("soft guard does not impose an arbitrary eight-check lifetime limit", () => {
   const result = exporter.exportLuau(`local x=1
 return x`, { protection: { preset: "standard" } });
