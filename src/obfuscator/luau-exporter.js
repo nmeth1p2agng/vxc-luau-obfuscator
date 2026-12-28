@@ -1439,7 +1439,7 @@ local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,T,MH,CH,NONE
+local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
 local pc=1
 local K=0
 local SK=0
@@ -1447,6 +1447,7 @@ local SK=0
 local _armed=false
 local _tok_n=0
 local _check_n=0
+local _state_stamp=0
 local function _wipe()
 if type(W)=="table" then for i=1,#W do W[i]=0 end end
 if type(C)=="table" then for i=1,#C do C[i]={0} end end
@@ -1460,6 +1461,7 @@ pc=1
 _armed=false
 _tok_n=0
 _check_n=0
+_state_stamp=0
 end
 local function _corrupt()
 -- Silent full-state corruption (no descriptive error, no oracle).
@@ -1512,6 +1514,25 @@ local x=u32(chain+key*65599+index*257+pop*131+arg*17)
 x=u32(x*65599+key+pop*97+11)
 x=u32(x*257+arg+index*17+29)
 return x
+end
+-- Runtime state seal covers the VM cursor and execution-chain state. It is
+-- refreshed only at legitimate parser transitions, then checked at read and
+-- periodic execution boundaries. This is consistency validation, not a secret
+-- cryptographic MAC against an attacker who can rewrite the generated code.
+local function _state_value()
+local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+K*3+CH)
+x=u32(x*33+pc*7+_tok_n*11+K%65521)
+return x
+end
+local function _state_commit()
+_state_stamp=_state_value()
+end
+local function _state_check()
+if type(_state_stamp)~="number" or _state_stamp==0 or _state_stamp~=_state_value() then
+B("guard:runtime-state")
+return false
+end
+return true
 end
 local function bxor(a,b)
 local r,bit=0,1
@@ -1654,6 +1675,7 @@ end
 local vcount=0
 local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
+_state_check()
 heartbeat()
 vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
@@ -1679,6 +1701,7 @@ _corrupt()
 if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
 end
+_state_check()
 _tok_n=_tok_n+1
 -- Dump scripts typically linear-scan every word without parser interleaving.
 -- Legitimate parse also scans linearly, so we only trip on extreme multiples
@@ -1691,6 +1714,7 @@ return @@EOF@@,NONE,nil
 end
 if pc>#W then
 if K~=CH then B("chain-runtime") end
+_state_commit()
 return @@EOF@@,NONE,nil
 end
 local w=W[pc]
@@ -1706,6 +1730,7 @@ local s=M[pop]
 if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
 pc=pc+1
+_state_commit()
 local text=nil
 if a~=NONE then text=G(a) end
 return s,a,text
@@ -2551,6 +2576,7 @@ local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
+_state_commit()
 @@RUNGUARD@@
 check()
 loop_depth=0
