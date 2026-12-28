@@ -217,8 +217,10 @@ return calculate(10)`);
 test("VXC String Exposure Reduction V2 clears transient decoder references and consumed bytes", () => {
   const result = exporter.exportLuau("local message = 'temporary string buffer'\nreturn message");
   const source = result.source;
-  assert.match(source, /local decoded=table\.concat\(out\)/);
-  assert.match(source, /for j=1,#out do out\[j\]=nil end/);
+  // The current decoder keeps transient numeric bytes in `out` and returns
+  // them to the recipe assembler; it no longer concatenates decoded strings.
+  assert.match(source, /local function _dec_cell\(i\)/);
+  assert.match(source, /local out=\{\}[\s\S]*?return out/);
   assert.match(source, /for j=1,#raw do raw\[j\]=0 end/);
   assert.match(source, /C\[i\]=\{\}\s*T\[i\]=true/);
   assert.equal(result.transforms.stringExposureReduction, true);
