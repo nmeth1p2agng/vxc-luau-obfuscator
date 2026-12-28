@@ -24,6 +24,7 @@ const PRESETS = Object.freeze({
     encryptTables: true,
     antiDump: true,
     antiDecompile: true,
+    trapProtection: true,
     antiHook: true,
     antiDebug: false,
     randomizeNames: false,
@@ -35,6 +36,7 @@ const PRESETS = Object.freeze({
     encryptTables: true,
     antiDump: true,
     antiDecompile: true,
+    trapProtection: true,
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
@@ -46,6 +48,7 @@ const PRESETS = Object.freeze({
     encryptTables: true,
     antiDump: true,
     antiDecompile: true,
+    trapProtection: true,
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
@@ -150,6 +153,7 @@ export function normalizeProtection(input) {
     encryptTables: pick("encryptTables"),
     antiDump: pick("antiDump"),
     antiDecompile: pick("antiDecompile"),
+    trapProtection: pick("trapProtection"),
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
     randomizeNames: pick("randomizeNames"),
@@ -415,6 +419,43 @@ function luaStringLiteral(value) {
       .replace(/\n/g, "\\n") +
     '"'
   );
+}
+
+/**
+ * Independent VXC trap/canary layer. This is a local integrity tripwire,
+ * not an anti-analysis guarantee and not a substitute for payload MACs.
+ * The expected digest is generated at build time and checked in fixed order.
+ */
+export function buildTrapProtectionLua(seed = 1) {
+  const base = (Number(seed) >>> 0) || 1;
+  const values = Array.from({ length: 6 }, (_, i) =>
+    (Math.imul(base ^ (0x45d9f3b + i * 0x1021), 0x27d4eb2d) >>> 0) % 65521
+  );
+  let digest = (base + 0x71a92) % 4294967296;
+  for (let i = 0; i < values.length; i++) {
+    digest = (digest * 33 + values[i] + i + 1) % 4294967296;
+  }
+  const expectedProbe = ((base % 997) * 17 + 29) % 65521;
+  return `local _vxc_trap_check
+ do
+ local _trap_data={${values.join(",")}}
+ local _trap_expected=${digest}
+ local _trap_seed=${base}
+ local function _trap_probe(x) return (x*17+29)%65521 end
+ local _trap_probe_ref=_trap_probe
+ _vxc_trap_check=function()
+ if type(_trap_data)~="table" or #_trap_data~=6 then return false end
+ local h=(_trap_seed%4294967296+0x71a92)%4294967296
+ for i=1,6 do
+ local v=_trap_data[i]
+ if type(v)~="number" or v%1~=0 then return false end
+ h=(h*33+v+i)%4294967296
+ end
+ if h~=_trap_expected then return false end
+ if _trap_probe~=_trap_probe_ref or _trap_probe(_trap_seed%997)~=${expectedProbe} then return false end
+ return true
+ end
+ end`;
 }
 
 export function buildPrologueLua(config, errorPrefix) {
