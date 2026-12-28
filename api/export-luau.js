@@ -5,6 +5,7 @@ const PROTECTION_KEYS = [
   "encryptTables",
   "antiDump",
   "antiDecompile",
+  "trapProtection",
   "antiHook",
   "antiDebug",
   "randomizeNames",
