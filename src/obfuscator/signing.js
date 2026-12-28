@@ -22,10 +22,18 @@ function calculateChecksum(data) {
     .digest("hex");
 }
 
+function isHmacRequired() {
+  // Production package signing fails closed. Development keeps the legacy
+  // unsigned path unless explicitly switched to strict mode.
+  return process.env.VXC_REQUIRE_PACKAGE_HMAC === "1" ||
+    process.env.NODE_ENV === "production" ||
+    process.env.VERCEL_ENV === "production";
+}
+
 function getAuthSecret() {
   const secret = process.env.VXC_PACKAGE_AUTH_SECRET;
   if (typeof secret !== "string" || Buffer.byteLength(secret, "utf8") < 32) {
-    if (process.env.VXC_REQUIRE_PACKAGE_HMAC === "1") {
+    if (isHmacRequired()) {
       throw new Error(
         "VXC_PACKAGE_AUTH_SECRET must contain at least 32 UTF-8 bytes when package HMAC is required."
       );
@@ -123,7 +131,7 @@ export function verifyPackage(pkg) {
     throw new Error("Package checksum mismatch.");
   }
 
-  const requireHmac = process.env.VXC_REQUIRE_PACKAGE_HMAC === "1";
+  const requireHmac = isHmacRequired();
   if (!auth) {
     if (requireHmac) {
       throw new Error("Package HMAC is required but missing.");
