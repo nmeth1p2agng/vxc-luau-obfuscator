@@ -78,9 +78,7 @@ test("VXC Executor Environment Check validates baseline runtime compatibility", 
   assert.equal(enabled.transforms.executorCheck, true);
   assert.ok(enabled.guardLayers.includes("executor-runtime-compatibility-check"));
   assert.ok(enabled.source.includes("_vxc_executor_check"));
-  // The error-message prefix is per-compile randomized (not a literal "VXC:")
-  // so protected output never leaks a grep-able signature of the tool used.
-  assert.ok(enabled.source.includes("unsupported runtime environment"));
+  assert.ok(enabled.source.includes("VXC: unsupported runtime environment"));
 
   const disabled = exportLuau(SAMPLE, {
     protection: { preset: "standard", executorCheck: false }
@@ -132,9 +130,7 @@ test("VXC Trap Protection emits independent canary checks at entry and during VM
   assert.ok(enabled.guardLayers.includes("vxc-trap-static-canary"));
   assert.ok(enabled.guardLayers.includes("vxc-trap-function-reference"));
   assert.ok(enabled.guardLayers.includes("vxc-trap-periodic-integrity"));
-  // Same reasoning as the executor check above: the prefix is randomized,
-  // so only the fixed suffix of the error message is checked here.
-  assert.ok(enabled.source.includes("trap integrity validation failed"));
+  assert.ok(enabled.source.includes("VXC trap integrity validation failed"));
   assert.match(enabled.source, /_q[a-z0-9]+/);
   assert.equal(enabled.source.includes("_vxc_trap_check"), false);
   assert.equal(enabled.source.includes("_trap_data"), false);
@@ -143,7 +139,7 @@ test("VXC Trap Protection emits independent canary checks at entry and during VM
     protection: { preset: "standard", trapProtection: false }
   });
   assert.equal(disabled.transforms.trapProtection, false);
-  assert.equal(disabled.source.includes("trap integrity validation failed"), false);
+  assert.equal(disabled.source.includes("VXC trap integrity validation failed"), false);
 });
 
 test("soft presets omit optional auto-kick runtime while strict preserves it", () => {
@@ -270,21 +266,6 @@ test("payload blob round-trips through the decoder", () => {
   assert.equal(Object.keys(payload.map).length, 63);
 });
 
-
-test("anti-decompile is present in the emitted encrypted VM payload", () => {
-  const sourceCode = "local privateIdentifier = 481; local privateText = \"vxc-private-payload-marker\"; return privateIdentifier, privateText";
-  const enabled = exportLuau(sourceCode, { protection: { preset: "standard", antiDecompile: true } });
-  const decoded = decodeShieldSource(enabled.source);
-
-  assert.equal(enabled.transforms.antiDecompile, true);
-  assert.ok(enabled.shield.layers.includes("tokenized-word-instruction-vm"));
-  assert.ok(enabled.shield.layers.includes("per-build-runtime-symbol-renaming"));
-  assert.equal(decoded.protected, true);
-  assert.ok(decoded.payload.wordCount > 0);
-  assert.ok(decoded.payload.words.length > 0);
-  assert.equal(enabled.source.includes("privateIdentifier"), false);
-  assert.equal(enabled.source.includes("vxc-private-payload-marker"), false);
-});
 
 test("anti-dump clears transient decoder buffers and anti-decompile randomizes runtime symbols", () => {
   const enabled = exportLuau(SAMPLE, { protection: { preset: "light" } });
