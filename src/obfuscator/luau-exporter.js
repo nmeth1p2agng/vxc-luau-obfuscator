@@ -1508,10 +1508,10 @@ local function _opcodes()
 if type(M)~="table" then B("module:opcodes") end
 local n=0
 for k,v in pairs(M) do
-if type(k)~="number" or type(v)~="number" then B("module:opcodes") end
+if type(k)~="number" or type(v)~="number" or v<1 or v>63 then B("module:opcodes") end
 n=n+1
 end
-if n~=63 then B("module:opcodes") end
+if n<=0 then B("module:opcodes") end
 return true
 end
 local function _runtime()
