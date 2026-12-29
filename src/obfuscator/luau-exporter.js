@@ -1001,18 +1001,6 @@ function cellSeal(bytes, index, salt) {
   return x;
 }
 
-// Group the per-cell seals into independently checked blocks. This adds a
-// second integrity lane without changing the VM instruction or payload format.
-function blockSeal(cellChecks, blockIndex, salt, blockSize = 16) {
-  const start = blockIndex * blockSize;
-  const end = Math.min(start + blockSize, cellChecks.length);
-  let x = (salt + (blockIndex + 1) * 193 + 0x71a92) % 4294967296;
-  for (let i = start; i < end; i++) {
-    x = (x * 33 + cellChecks[i] * 17 + (i + 1) * 31) % 4294967296;
-  }
-  return x;
-}
-
 function mapSeal(map) {
   let x = 0;
   for (const key of Object.keys(map).map(Number).sort((a, b) => a - b)) {
@@ -1273,12 +1261,7 @@ CH=${program.chainCheck}
 NONE=${ARG_NONE}`;
   }
 
-  const blockSize = 16;
-  const blockChecks = Array.from(
-    { length: Math.ceil(program.cellChecks.length / blockSize) },
-    (_, index) => blockSeal(program.cellChecks, index, program.salt, blockSize)
-  );
-  payloadLua = `${payloadLua}\nQ={${blockChecks.join(",")}}\nQB=${blockSize}\nT={}`;
+  payloadLua = `${payloadLua}\nT={}`;
 
   const errorPrefix = protectedMode
     ? `p${(program.salt % 0xfff).toString(16)}:`
@@ -1439,7 +1422,7 @@ local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
+local Z,H,C,W,M,R,D,T,MH,CH,NONE
 local pc=1
 local K=0
 local SK=0
@@ -1447,7 +1430,6 @@ local SK=0
 local _armed=false
 local _tok_n=0
 local _check_n=0
-local _state_stamp=0
 local function _wipe()
 if type(W)=="table" then for i=1,#W do W[i]=0 end end
 if type(C)=="table" then for i=1,#C do C[i]={0} end end
@@ -1461,7 +1443,6 @@ pc=1
 _armed=false
 _tok_n=0
 _check_n=0
-_state_stamp=0
 end
 local function _corrupt()
 -- Silent full-state corruption (no descriptive error, no oracle).
@@ -1515,25 +1496,6 @@ x=u32(x*65599+key+pop*97+11)
 x=u32(x*257+arg+index*17+29)
 return x
 end
--- Runtime state seal covers the VM cursor and execution-chain state. It is
--- refreshed only at legitimate parser transitions, then checked at read and
--- periodic execution boundaries. This is consistency validation, not a secret
--- cryptographic MAC against an attacker who can rewrite the generated code.
-local function _state_value()
-local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+K*3+CH)
-x=u32(x*33+pc*7+_tok_n*11+K%65521)
-return x
-end
-local function _state_commit()
-_state_stamp=_state_value()
-end
-local function _state_check()
-if type(_state_stamp)~="number" or _state_stamp==0 or _state_stamp~=_state_value() then
-B("guard:runtime-state")
-return false
-end
-return true
-end
 local function bxor(a,b)
 local r,bit=0,1
 for _=1,8 do
@@ -1563,59 +1525,10 @@ key=u32(key*1664525+1013904223+(j-1))
 out[j]=string.char(bxor(raw[j],key%256))
 end
 local decoded=table.concat(out)
--- Best-effort transient buffer cleanup. Lua strings are immutable, so this
--- releases references but cannot securely erase the returned plaintext string.
-for j=1,#out do out[j]=nil end
-for j=1,#raw do raw[j]=0 end
--- Consume each payload cell once; retain neither its byte table nor fragments.
+-- Consume each payload cell once; keep only its integrity state, not ciphertext.
 C[i]={}
 T[i]=true
 return decoded
-end
--- VXC Runtime Memory Integrity V1.
--- Keep private references and expected dense-array sizes for core VM storage.
--- This detects accidental/replacement/shape corruption; it is not tamper-proof
--- against an attacker who can rewrite the generated runtime itself.
-local _mem_refs={C=C,W=W,R=R,D=D,Q=Q,M=M}
-local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q}
--- Stage 8: snapshot the opcode map independently from its table reference.
--- The order-independent sum complements the existing uniqueness/range checks.
-local function _mem_map_fingerprint(t)
-local count,sum=0,0
-for k,v in pairs(t) do
-if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 then
-return -1,-1
-end
-count=count+1
-sum=(sum+k*31+v*17)%4294967296
-end
-return count,sum
-end
-local _mem_map_count,_mem_map_sum=_mem_map_fingerprint(M)
-local function _mem_validate_table(t,expected)
-if type(t)~="table" or type(expected)~="number" or expected<0 then
-B("guard:memory-table")
-return false
-end
-local count=0
-for k in pairs(t) do
-if type(k)~="number" or k%1~=0 or k<1 or k>expected then
-B("guard:memory-index")
-return false
-end
-count=count+1
-end
-if count~=expected then
-B("guard:memory-cardinality")
-return false
-end
-for i=1,expected do
-if rawget(t,i)==nil then
-B("guard:memory-hole")
-return false
-end
-end
-return true
 end
 -- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
 -- Independent instruction, payload, and opcode-map validation lanes.
@@ -1635,16 +1548,8 @@ local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
-if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" or type(Q)~="table" or QB~=16 then B("guard:tables") end
--- Verify identity and exact dense cardinality, not only Lua's undefined-on-holes #.
-if C~=_mem_refs.C or W~=_mem_refs.W or R~=_mem_refs.R or D~=_mem_refs.D or Q~=_mem_refs.Q or M~=_mem_refs.M then B("guard:memory-reference") end
-_mem_validate_table(W,_mem_sizes.W)
-_mem_validate_table(C,_mem_sizes.C)
-_mem_validate_table(R,_mem_sizes.R)
-_mem_validate_table(D,_mem_sizes.D)
-_mem_validate_table(Q,_mem_sizes.Q)
-if #W~=_mem_sizes.W or #C~=_mem_sizes.C or #R~=_mem_sizes.R or #D~=_mem_sizes.D or #Q~=_mem_sizes.Q then B("guard:memory-size") end
-if #R~=n or #D~=#C or #Q~=math.ceil(#D/QB) then B("guard:manifest-size") end
+if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" then B("guard:tables") end
+if #R~=n or #D~=#C then B("guard:manifest-size") end
 local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
 if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 or v<1 or v>63 or mapSeen[v] then B("guard:map-entry") end
@@ -1653,9 +1558,6 @@ mapCount=mapCount+1
 mapSum=(mapSum+k*31+v*17)%4294967296
 end
 if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
--- Cross-layer opcode-map seal: compare live contents to the independent
--- generation-time snapshot as well as the legacy MH check.
-if mapCount~=_mem_map_count or mapSum~=_mem_map_sum then B("guard:map-manifest") end
 local chain=keyedSeed(SK,Z)
 for i=1,n do
 local w=W[i]
@@ -1664,8 +1566,7 @@ local mac=w%32768
 local t=math.floor(w/32768)
 local a=t%262144
 local pop=math.floor(t/262144)
-local semantic=M[pop]
-if type(semantic)~="number" or semantic%1~=0 or semantic<1 or semantic>63 then B("guard:opcode") end
+if M[pop]==nil then B("guard:opcode") end
 if a~=NONE and (a<1 or a>#C or a%1~=0) then B("guard:operand") end
 local expected=(Z+(i-1)*131+pop*17+a*3)%32768
 expected=(expected*33+7)%32768
@@ -1697,21 +1598,6 @@ digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
 end
 end
--- Verify independent 16-cell blocks against the original per-cell seals.
--- D is session-folded at arm, so reverse that fold before hashing each block.
-for block=1,#Q do
-local first=(block-1)*QB+1
-local last=math.min(first+QB-1,#D)
-local digest=(Z+block*193+0x71a92)%4294967296
-for i=first,last do
-local base=u32(D[i]-SK*97-i*51)
-digest=(digest*33+base*17+i*31)%4294967296
-end
-if Q[block]~=digest then B("guard:block-seal") end
-end
-for k,v in pairs(Q) do
-if type(k)~="number" or k%1~=0 or k<1 or k>#Q then B("guard:block-index") end
-end
 for k,v in pairs(T) do
 if type(k)~="number" or k%1~=0 or k<1 or k>#C or v~=true then B("guard:cell-state") end
 end
@@ -1736,7 +1622,6 @@ end
 local vcount=0
 local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
-_state_check()
 heartbeat()
 vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
@@ -1756,37 +1641,12 @@ local parse_block,parse_stat,parse_expr,parse_explist
 local parse_name,parse_funcbody,parse_prefix,apply_suffix
 local parse_args,parse_table,parse_ifexp,parse_atom
 local SELF=string.char(115,101,108,102)
--- VXC Instruction Validation V3: validate the complete decoded word before
--- changing the VM cursor, execution chain, or consuming a payload cell.
-local function _instruction_check(w,index)
-if type(index)~="number" or index%1~=0 or index<1 or index>#W then B("guard:instruction-index") return nil,nil end
-if type(w)~="number" or w~=w or w<0 or w%1~=0 then B("guard:instruction-word") return nil,nil end
-local mac=w%32768
-local t=(w-mac)/32768
-local a=t%262144
-local pop=(t-a)/262144
-if pop%1~=0 or pop<1 or pop>4000 then B("guard:opcode-range") return nil,nil end
-local semantic=M[pop]
-if type(semantic)~="number" or semantic%1~=0 or semantic<1 or semantic>63 then B("guard:opcode-semantic") return nil,nil end
-if a~=NONE and (a%1~=0 or a<1 or a>#C) then B("guard:operand-range") return nil,nil end
-local expected=(Z+(index-1)*131+pop*17+a*3)%32768
-expected=(expected*33+7)%32768
-if mac~=expected then B("guard:instruction-mac") return nil,nil end
-local secondary=(Z+(index-1)*65599+pop*257+a*17)%4294967296
-secondary=(secondary*33+17)%4294967296
-secondary=(secondary*33+(index-1)+29)%4294967296
-secondary=u32(secondary+SK*65599+index*257)
-if R[index]~=secondary then B("guard:instruction-seal") return nil,nil end
-if a~=NONE and T[a] then B("guard:operand-consumed") return nil,nil end
-return semantic,a,pop
-end
 read_tok=function()
 if not _armed then
 _corrupt()
 if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
 end
-_state_check()
 _tok_n=_tok_n+1
 -- Dump scripts typically linear-scan every word without parser interleaving.
 -- Legitimate parse also scans linearly, so we only trip on extreme multiples
@@ -1799,67 +1659,28 @@ return @@EOF@@,NONE,nil
 end
 if pc>#W then
 if K~=CH then B("chain-runtime") end
-_state_commit()
 return @@EOF@@,NONE,nil
 end
 local w=W[pc]
-local s,a,pop=_instruction_check(w,pc)
-if s==nil then return @@EOF@@,NONE,nil end
+local mac=w%32768
+local t=(w-mac)/32768
+local a=t%262144
+local pop=(t-a)/262144
 local idx=pc-1
+local x=(Z+idx*131+pop*17+a*3)%32768
+x=(x*33+7)%32768
+if x~=mac then B("mac") end
+local s=M[pop]
+if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
 pc=pc+1
-_state_commit()
 local text=nil
 if a~=NONE then text=G(a) end
 return s,a,text
 end
--- VXC Control Flow Integrity V1: track parser block entry/exit and
--- token-cursor transitions. This validates parser consistency; it is not a
--- cryptographic barrier against an attacker who can rewrite the generated VM.
-local _flow_stack,_flow_serial,_flow_stamp={},0,0
-local function _flow_value()
-local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+#_flow_stack*313+_flow_serial*97)
-x=u32(x*33+(sem or 0)*7+(arg or 0)*11+K%65521)
-for i=1,#_flow_stack do
-local f=_flow_stack[i]
-x=u32(x*257+f.id*31+f.kind*17+f.start*7+i*13)
-end
-return x
-end
-local function _flow_commit()
-_flow_stamp=_flow_value()
-end
-local function _flow_check()
-if type(_flow_stamp)~="number" or _flow_stamp~=_flow_value() then
-B("guard:control-flow-state")
-return false
-end
-return true
-end
-local function _flow_enter(kind)
-_flow_check()
-if type(kind)~="number" or kind%1~=0 or kind<1 or kind>9 or #_flow_stack>=256 then
-B("guard:control-flow-entry")
-end
-_flow_serial=_flow_serial+1
-_flow_stack[#_flow_stack+1]={id=_flow_serial,kind=kind,start=pc}
-_flow_commit()
-return _flow_serial
-end
-local function _flow_leave(kind)
-_flow_check()
-local f=_flow_stack[#_flow_stack]
-if not f or f.kind~=kind or pc<f.start then
-B("guard:control-flow-exit")
-end
-_flow_stack[#_flow_stack]=nil
-_flow_commit()
-end
 pull=function()
-_flow_check()
 sem,arg,txt=nsem,narg,ntxt
 nsem,narg,ntxt=read_tok()
-_flow_commit()
 end
 local function is_stop(list)
 for i=1,#list do
@@ -1918,7 +1739,7 @@ local saved_loop=loop_depth
 local saved_va=vararg_ok
 loop_depth=0
 vararg_ok=vararg
-local body=parse_block({@@END@@},2)
+local body=parse_block({@@END@@})
 loop_depth=saved_loop
 vararg_ok=saved_va
 if sem~=@@END@@ then B("end") end
@@ -2100,9 +1921,7 @@ end
 local function lvalue(node)
 return node.k==125 or node.k==133 or node.k==132
 end
-parse_block=function(stops,flowKind)
-flowKind=flowKind or 1
-_flow_enter(flowKind)
+parse_block=function(stops)
 local stats={}
 while not is_stop(stops) do
 if sem==@@EOF@@ then B("eof") end
@@ -2119,7 +1938,6 @@ break
 end
 end
 end
-_flow_leave(flowKind)
 return {k=101,s=stats}
 end
 parse_stat=function()
@@ -2174,14 +1992,14 @@ while true do
 local cond=parse_expr(1)
 if sem~=@@THEN@@ then B("then") end
 pull()
-local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@},3)
+local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@})
 arms[#arms+1]={c=cond,b=body}
 if sem==@@ELSEIF@@ then pull() else break end
 end
 local elsebody=nil
 if sem==@@ELSE@@ then
 pull()
-elsebody=parse_block({@@END@@},4)
+elsebody=parse_block({@@END@@})
 end
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2193,7 +2011,7 @@ local cond=parse_expr(1)
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@},5)
+local body=parse_block({@@END@@})
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2202,7 +2020,7 @@ end
 if sem==@@REPEAT@@ then
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@UNTIL@@},6)
+local body=parse_block({@@UNTIL@@})
 loop_depth=loop_depth-1
 if sem~=@@UNTIL@@ then B("until") end
 pull()
@@ -2226,7 +2044,7 @@ end
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@},7)
+local body=parse_block({@@END@@})
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2242,7 +2060,7 @@ local exprs=parse_explist()
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@},8)
+local body=parse_block({@@END@@})
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2250,7 +2068,7 @@ return {k=109,n=names,e=exprs,b=body}
 end
 if sem==@@DO@@ then
 pull()
-local body=parse_block({@@END@@},9)
+local body=parse_block({@@END@@})
 if sem~=@@END@@ then B("end") end
 pull()
 return {k=110,b=body}
@@ -2701,7 +2519,6 @@ local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
-_state_commit()
 @@RUNGUARD@@
 check()
 loop_depth=0
@@ -2712,7 +2529,6 @@ depth=0
 -- nsem=nil and the parser later reports the misleading stat@...:nil.
 _vxc_parsing=true
 nsem,narg,ntxt=read_tok()
-_flow_commit()
 pull()
 local root={
 parent=nil,
@@ -2721,7 +2537,7 @@ map={},
 va=P(...),
 va_flag=true
 }
-local ast=parse_block({@@EOF@@},1)
+local ast=parse_block({@@EOF@@})
 if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
 if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
@@ -2983,14 +2799,6 @@ end`;
       "dense-array-validation",
       "pre-parse-validation",
       "instruction-chain-digest",
-      "parser-control-flow-state-integrity",
-      "typed-block-entry-exit-validation",
-      "transient-string-buffer-reference-cleanup",
-      "consumed-ciphertext-byte-zeroing",
-      "runtime-memory-reference-integrity",
-      "runtime-memory-dense-cardinality-validation",
-      "opcode-map-reference-integrity-v3",
-      "cross-layer-opcode-map-manifest-v3",
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
       ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
@@ -3011,11 +2819,6 @@ end`;
       opcodeMapIntegrity: true,
       manifestValidation: true,
       instructionChainDigest: true,
-      controlFlowIntegrity: true,
-      typedParserBlockValidation: true,
-      stringExposureReduction: true,
-      runtimeMemoryIntegrity: true,
-      multiLayerIntegrityV3: true,
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
