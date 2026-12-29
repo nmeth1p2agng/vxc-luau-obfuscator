@@ -7,7 +7,6 @@ import {
   buildRenameMap,
   buildShieldPayload,
   buildTrapProtectionLua,
-  getTrapProtectionNames,
   computeWatermarkTag,
   normalizeProtection,
   transformLua
@@ -1040,7 +1039,8 @@ function chainStep(chain, pop, arg, index, salt) {
   return x;
 }
 
-function sealBytes(bytes, index, salt) {
+function seal(text, index, salt) {
+  const bytes = Buffer.from(text, "utf8");
   let key = u32(salt * index + 2654435769);
   const out = [];
   for (let j = 0; j < bytes.length; j++) {
@@ -1050,63 +1050,12 @@ function sealBytes(bytes, index, salt) {
   return out;
 }
 
-function seal(text, index, salt) {
-  return sealBytes(Buffer.from(text, "utf8"), index, salt);
-}
-
-/** Split payload into 2–6 random chunks so no full string sits in one cell. */
-function splitPayload(text, rng) {
-  const bytes = Buffer.from(String(text), "utf8");
-  if (bytes.length <= 1) return [bytes];
-  const chunks = [];
-  let i = 0;
-  while (i < bytes.length) {
-    const remain = bytes.length - i;
-    let sz;
-    if (remain <= 2) sz = remain;
-    else {
-      const maxSz = Math.min(5, remain);
-      sz = 1 + (rng() % maxSz);
-    }
-    chunks.push(Buffer.from(bytes.subarray(i, i + sz)));
-    i += sz;
-  }
-  if (chunks.length === 1 && bytes.length > 2) {
-    const mid = 1 + (rng() % (bytes.length - 1));
-    return [Buffer.from(bytes.subarray(0, mid)), Buffer.from(bytes.subarray(mid))];
-  }
-  // Cap extreme fragmentation
-  if (chunks.length > 6) {
-    const merged = [];
-    const group = Math.ceil(chunks.length / 6);
-    for (let g = 0; g < chunks.length; g += group) {
-      merged.push(Buffer.concat(chunks.slice(g, g + group)));
-    }
-    return merged;
-  }
-  return chunks;
-}
-
-/** Recipe: [min_pc:u16 LE][n:u8][idx1:u16 LE]...[idxN:u16 LE] */
-function encodeRecipe(minPc, cellIndices) {
-  const buf = Buffer.alloc(2 + 1 + cellIndices.length * 2);
-  buf.writeUInt16LE(Math.min(minPc, 65535) >>> 0, 0);
-  buf[2] = cellIndices.length & 0xff;
-  for (let i = 0; i < cellIndices.length; i++) {
-    buf.writeUInt16LE(cellIndices[i] & 0xffff, 3 + i * 2);
-  }
-  return buf;
-}
-
 function makeRng(seed) {
-  // xorshift32 — stronger than classic LCG; still deterministic for build reproducibility.
   let state = seed >>> 0;
-  if (state === 0) state = 0x9e3779b9;
+  if (state === 0) state = 1;
   return () => {
-    state ^= state << 13;
-    state ^= state >>> 17;
-    state ^= state << 5;
-    return state >>> 0;
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
   };
 }
 
@@ -1117,8 +1066,6 @@ function buildProgram(tokens, seed) {
   const cells = [];
   const significant = tokens.filter((token) => token.type !== "eof");
 
-  // Collect payloads with fragmentation + recipes. Cell table is shuffled later.
-  const pending = []; // { semantic, recipeMinPc, chunks: Buffer[], isPlain: bool }
   for (let index = 0; index < significant.length; index++) {
     const token = significant[index];
     const semantic = tokenSemantic(token);
@@ -1126,79 +1073,13 @@ function buildProgram(tokens, seed) {
       throw new SyntaxError(`Unknown token '${token.value}'`);
     }
     const payload = tokenPayload(token);
+    let arg = ARG_NONE;
     if (payload !== null) {
-      const chunks = splitPayload(payload, rng);
-      pending.push({ semantic, recipeMinPc: index, chunks });
-    } else {
-      pending.push({ semantic, recipeMinPc: 0, chunks: null });
+      cells.push(seal(payload, cells.length + 1, salt));
+      arg = cells.length;
     }
-  }
-
-  // Allocate fragment cells first (placeholders), then recipe cells, then shuffle.
-  const fragmentEntries = []; // { bytes, owner }
-  const recipePlans = []; // { minPc, fragmentLocalIds: number[], wordIndex }
-  for (let wi = 0; wi < pending.length; wi++) {
-    const item = pending[wi];
-    if (!item.chunks) {
-      words.push(null);
-      words[wi] = { semantic: item.semantic, arg: ARG_NONE };
-      continue;
-    }
-    const fragIds = [];
-    for (const chunk of item.chunks) {
-      fragIds.push(fragmentEntries.length);
-      fragmentEntries.push({ bytes: chunk });
-    }
-    recipePlans.push({ minPc: item.recipeMinPc, fragIds, wordIndex: wi });
     words.push(null);
-    words[wi] = { semantic: item.semantic, arg: -1 }; // filled after shuffle
-  }
-
-  // Build raw cell list: fragments then recipes (pre-shuffle order)
-  const rawCells = []; // { kind: 'frag'|'recipe', bytes: Buffer, plan?: ... }
-  for (const fr of fragmentEntries) {
-    rawCells.push({ kind: "frag", bytes: fr.bytes });
-  }
-  const recipeCellLocal = []; // index into rawCells for each recipePlan
-  for (const plan of recipePlans) {
-    recipeCellLocal.push(rawCells.length);
-    // placeholder bytes; real recipe rewritten after shuffle remap
-    rawCells.push({ kind: "recipe", bytes: Buffer.alloc(3), plan });
-  }
-
-  // Fisher–Yates shuffle cell order
-  const order = Array.from({ length: rawCells.length }, (_, i) => i);
-  for (let i = order.length - 1; i > 0; i--) {
-    const j = rng() % (i + 1);
-    [order[i], order[j]] = [order[j], order[i]];
-  }
-  const oldToNew = new Array(rawCells.length);
-  order.forEach((oldIdx, newIdx) => {
-    oldToNew[oldIdx] = newIdx + 1; // 1-based cell indices
-  });
-
-  // Materialize sealed cells in shuffled order
-  for (let newIdx = 0; newIdx < order.length; newIdx++) {
-    const oldIdx = order[newIdx];
-    const entry = rawCells[oldIdx];
-    const cellIndex = newIdx + 1;
-    if (entry.kind === "frag") {
-      cells.push(sealBytes(entry.bytes, cellIndex, salt));
-    } else {
-      // remap fragment ids to shuffled 1-based indices
-      const plan = entry.plan;
-      const mapped = plan.fragIds.map((fid) => oldToNew[fid]);
-      const recipeBuf = encodeRecipe(plan.minPc, mapped);
-      cells.push(sealBytes(recipeBuf, cellIndex, salt));
-      words[plan.wordIndex].arg = cellIndex; // point word at recipe cell
-    }
-  }
-
-  // Sanity: every non-NONE arg must be set
-  for (let wi = 0; wi < words.length; wi++) {
-    if (words[wi].arg === -1) {
-      throw new Error("Recipe arg was not assigned after shuffle");
-    }
+    words[index] = { semantic, arg };
   }
 
   const pops = [];
@@ -1406,56 +1287,36 @@ NONE=${ARG_NONE}`;
   const prologueLua = protectedMode
     ? buildPrologueLua(config, errorPrefix)
     : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
-local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
-  const executorCompatibilityLua = protectedMode && config.executorCheck
-    ? `local function _vxc_executor_check()
--- Check required language primitives only; optional executor APIs are not requirements.
-if type(type)~="function" or type(pcall)~="function" or
-type(pairs)~="function" or type(ipairs)~="function" or
-type(error)~="function" or type(tostring)~="function" or
-type(table)~="table" or type(string)~="table" or type(math)~="table" then
-error("${errorPrefix}unsupported runtime environment",0)
-end
-if type(table.concat)~="function" or type(string.byte)~="function" or
-type(string.char)~="function" or type(math.floor)~="function" then
-error("${errorPrefix}unsupported runtime environment",0)
-end
-return true
-end`
-    : "";
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
-  const completePrologueLua = [prologueLua, executorCompatibilityLua, trapProtectionLua]
-    .filter(Boolean).join("\n");
+  const completePrologueLua = trapProtectionLua
+    ? `${prologueLua}\n${trapProtectionLua}`
+    : prologueLua;
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
   const v2CombinedCheckLua = offlineV2
     ? `local function _vxc_v2c_check()
   local coreOk=check()
-  if _vxc_v2_failed or not coreOk then _vxc_v2_failed=true return false end
   local v2Ok=_vxc_v2_check()
-  if _vxc_v2_failed or not v2Ok then _vxc_v2_failed=true return false end
+  if not coreOk or not v2Ok then _vxc_v2_failed=true return false end
   return true
 end`
     : "";
   const v2CombinedPeriodicLua = offlineV2
-    ? "if not _vxc_v2c_check() then _vxc_v2_failed=true return end"
+    ? "if not _vxc_v2c_check() then _vxc_v2_failed=true end"
     : "check()";
 
   const guardCalls = [];
   if (protectedMode) {
-    // A soft guard may return instead of throwing. Stop before the core check
-    // or parser can continue with payload tables already marked as corrupt.
-    guardCalls.push("if not _vxc_modules_check() then _vxc_v2_failed=true return end");
-    if (config.executorCheck) guardCalls.push(`if not _vxc_executor_check or not _vxc_executor_check() then error("${errorPrefix}unsupported runtime environment",0) end`);
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.antiDebug) {
       // Full env suite at run entry: debug + timing + NaN + GUID + env-log
-      guardCalls.push("if _vxc_envscan then _vxc_envscan() end");
+      guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
     }
     if (
       config.requireGame ||
@@ -1469,77 +1330,37 @@ end`
     }
   }
   if (protectedMode && config.trapProtection) {
-    const trapCheckName = getTrapProtectionNames(program.salt).check;
-    guardCalls.push(`if not ${trapCheckName} or not ${trapCheckName}() then if _vxc_mark then _vxc_mark(91) end error("${errorPrefix}trap integrity validation failed",0) end`);
+    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
   }
   const runGuardLua = guardCalls.join("\n");
 
   const recheckParts = [];
-  if (protectedMode) {
-    // Module validation scans the opcode map; avoid repeating it every few dozen AST blocks.
-    recheckParts.push("if vcount%((SK%97)+257)==0 and not _vxc_modules_check() then _vxc_v2_failed=true return end");
-  }
   if (protectedMode && config.antiHook) {
-    recheckParts.push("if vcount%((SK%67)+97)==0 and _vxc_guard then _vxc_guard() end");
+    recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
   }
   if (protectedMode && config.antiDebug) {
     // Stagger heavy checks so they don't all run on the same tick.
-    // The timing probe performs a 25,000-iteration loop; run it much less often.
-    recheckParts.push("if vcount%((SK%501)+900)==0 and _vxc_timing then _vxc_timing() end");
-    recheckParts.push("if vcount%((SK%127)+257)==0 and _vxc_nancheck then _vxc_nancheck() end");
-    recheckParts.push("if vcount%((SK%217)+503)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
-    recheckParts.push("if vcount%((SK%297)+701)==0 and _vxc_envlog then _vxc_envlog() end");
+    recheckParts.push("if vcount%((SK%17)+19)==0 and _vxc_dbg then _vxc_dbg() end");
+    recheckParts.push("if vcount%((SK%23)+29)==0 and _vxc_timing then _vxc_timing() end");
+    recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
+    recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
+    recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
   }
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (protectedMode && config.trapProtection) {
-    const trapCheckName = getTrapProtectionNames(program.salt).check;
-    recheckParts.push(`if vcount%((SK%137)+307)==0 and not ${trapCheckName}() then if _vxc_mark then _vxc_mark(92) end error("${errorPrefix}trap integrity validation failed",0) end`);
+    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
   }
   const recheckLua = recheckParts.join("\n");
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
-  const modularRuntimeLua = protectedMode ? `local function _vxc_modules_check()
-local function _fail(reason)
-B(reason)
-return false
-end
-local function _payload()
-if type(C)~="table" or type(D)~="table" or type(Q)~="table" then return _fail("module:payload") end
-return true
-end
-local function _instructions()
-if type(W)~="table" or type(R)~="table" or #W~=#R then return _fail("module:instructions") end
-return true
-end
-local function _opcodes()
-if type(M)~="table" then return _fail("module:opcodes") end
-local n=0
-for k,v in pairs(M) do
-if type(k)~="number" or type(v)~="number" or v<1 or v>63 then return _fail("module:opcodes") end
-n=n+1
-end
-if n<=0 then return _fail("module:opcodes") end
-return true
-end
-local function _runtime()
-if type(T)~="table" or type(QB)~="number" or QB<1 then return _fail("module:runtime") end
-return true
-end
-if not _payload() then return false end
-if not _instructions() then return false end
-if not _opcodes() then return false end
-if not _runtime() then return false end
-return true
-end
-` : "";
 
   const authBlock = onlineAuth
     ? `local VXC_AUTH_URL=@@AUTHURL@@
 local VXC_AUTH_TICKET=@@AUTHTICKET@@
 local function vxc_online_authorize()
-  if type(VXC_AUTH_URL)~="string" or VXC_AUTH_URL=="" or type(VXC_AUTH_TICKET)~="string" or VXC_AUTH_TICKET=="" then error("${errorPrefix}online authorization configuration missing",0) end
+  if type(VXC_AUTH_URL)~="string" or VXC_AUTH_URL=="" or type(VXC_AUTH_TICKET)~="string" or VXC_AUTH_TICKET=="" then error("VXC: online authorization configuration missing",0) end
   local ok,result=pcall(function()
     local gameObject=game
     if gameObject==nil then error("game unavailable") end
@@ -1571,7 +1392,7 @@ local function vxc_online_authorize()
     if type(decoded)~="table" or decoded.valid~=true then error("authorization ticket invalid or expired") end
     return true
   end)
-  if not ok or result~=true then error("${errorPrefix}online authorization failed: "..tostring(result),0) end
+  if not ok or result~=true then error("VXC online authorization failed: "..tostring(result),0) end
   return true
 end
 `
@@ -1616,8 +1437,8 @@ end
 end
 local function vx_run(...)
 @@AUTHGATE@@
-local _vxc_v2_failed=false
 @@V2BLOCK@@
+local _vxc_v2_failed=false
 local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
 local pc=1
 local K=0
@@ -1673,7 +1494,6 @@ local _vxc_parsing=false
 local function B(m)
 if not _vxc_parsing and _vxc_soft and _vxc_mark then
 local code=type(m)=="number" and m or (type(m)=="string" and #m or 1)
-_vxc_v2_failed=true
 _vxc_mark(code)
 _corrupt()
 if _vxc_maybeFail then _vxc_maybeFail() end
@@ -1714,87 +1534,50 @@ return false
 end
 return true
 end
-local _bitlib=type(bit32)=="table" and bit32 or nil
-local function _bitop(a,b,mode)
-a=u32(a); b=u32(b)
-local fn=_bitlib and (mode==1 and _bitlib.band or mode==2 and _bitlib.bor or _bitlib.bxor)
-if type(fn)=="function" then
-local ok,v=pcall(fn,a,b)
-if ok and type(v)=="number" then return u32(v) end
-end
+local function bxor(a,b)
 local r,bit=0,1
-for _=1,32 do
+for _=1,8 do
 local aa,bb=a%2,b%2
-local hit=(mode==1 and aa==1 and bb==1) or (mode==2 and (aa==1 or bb==1)) or (mode==3 and aa~=bb)
-if hit then r=r+bit end
+if aa~=bb then r=r+bit end
 a=(a-aa)/2
 b=(b-bb)/2
 bit=bit*2
 end
-return u32(r)
+return r
 end
-local function _bit_and(a,b) return _bitop(a,b,1) end
-local function _bit_or(a,b) return _bitop(a,b,2) end
-local function bxor(a,b) return _bitop(a,b,3) end
 @@PAYLOAD@@
 K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
--- Decrypt one sealed cell (static keystream + SK keystream).
-local function _dec_cell(i)
-local raw=C[i]
-if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return nil end
-local key=u32(Z*i+2654435769)
-local sk=u32(SK*65599+i*257)
-local out={}
-for j=1,#raw do
-key=u32(key*1664525+1013904223+(j-1))
-sk=u32(sk*1664525+1013904223+j)
-out[j]=bxor(raw[j],bxor(key%256,sk%256))
-end
-for j=1,#raw do raw[j]=0 end
-C[i]={}
-T[i]=true
-return out
-end
--- G(i): recipe cell → progress gate → assemble fragments (lazy computed string).
 local function G(i)
 if not _armed then
 _corrupt()
 if _vxc_mark then _vxc_mark(41) end
 return ""
 end
-local recipe=_dec_cell(i)
-if recipe==nil or #recipe<3 then B("recipe") return "" end
-local min_pc=recipe[1]+recipe[2]*256
-local nchunks=recipe[3]
-if nchunks<1 or nchunks>32 then B("recipe-n") return "" end
-if #recipe<3+nchunks*2 then B("recipe-len") return "" end
--- Progress gate: cannot materialize string before its first-use instruction window.
-if type(_tok_n)=="number" and _tok_n<min_pc then
-B("progress-gate")
-return ""
+local raw=C[i]
+if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
+local key=u32(Z*i+2654435769)
+local out={}
+for j=1,#raw do
+key=u32(key*1664525+1013904223+(j-1))
+out[j]=string.char(bxor(raw[j],key%256))
 end
-local parts={}
-for c=1,nchunks do
-local lo=recipe[3+(c-1)*2+1]
-local hi=recipe[3+(c-1)*2+2]
-local idx=lo+hi*256
-local frag=_dec_cell(idx)
-if frag==nil then B("frag") return "" end
-local chars={}
-for j=1,#frag do chars[j]=string.char(frag[j]) end
-parts[c]=table.concat(chars)
-for j=1,#frag do frag[j]=nil end
-end
-for j=1,#recipe do recipe[j]=nil end
-return table.concat(parts)
+local decoded=table.concat(out)
+-- Best-effort transient buffer cleanup. Lua strings are immutable, so this
+-- releases references but cannot securely erase the returned plaintext string.
+for j=1,#out do out[j]=nil end
+for j=1,#raw do raw[j]=0 end
+-- Consume each payload cell once; retain neither its byte table nor fragments.
+C[i]={}
+T[i]=true
+return decoded
 end
 -- VXC Runtime Memory Integrity V1.
 -- Keep private references and expected dense-array sizes for core VM storage.
 -- This detects accidental/replacement/shape corruption; it is not tamper-proof
 -- against an attacker who can rewrite the generated runtime itself.
-local _mem_refs={["C"]=C,["W"]=W,["R"]=R,["D"]=D,["Q"]=Q,["M"]=M}
-local _mem_sizes={["C"]=#C,["W"]=#W,["R"]=#R,["D"]=#D,["Q"]=#Q}
+local _mem_refs={C=C,W=W,R=R,D=D,Q=Q,M=M}
+local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q}
 -- Stage 8: snapshot the opcode map independently from its table reference.
 -- The order-independent sum complements the existing uniqueness/range checks.
 local function _mem_map_fingerprint(t)
@@ -1809,8 +1592,6 @@ end
 return count,sum
 end
 local _mem_map_count,_mem_map_sum=_mem_map_fingerprint(M)
--- M is a sparse opcode dictionary, so store its cardinality separately.
-_mem_sizes["M"]=_mem_map_count
 local function _mem_validate_table(t,expected)
 if type(t)~="table" or type(expected)~="number" or expected<0 then
 B("guard:memory-table")
@@ -1856,13 +1637,13 @@ if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
 if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" or type(Q)~="table" or QB~=16 then B("guard:tables") end
 -- Verify identity and exact dense cardinality, not only Lua's undefined-on-holes #.
-if C~=_mem_refs["C"] or W~=_mem_refs["W"] or R~=_mem_refs["R"] or D~=_mem_refs["D"] or Q~=_mem_refs["Q"] or M~=_mem_refs["M"] then B("guard:memory-reference") end
-_mem_validate_table(W,_mem_sizes["W"])
-_mem_validate_table(C,_mem_sizes["C"])
-_mem_validate_table(R,_mem_sizes["R"])
-_mem_validate_table(D,_mem_sizes["D"])
-_mem_validate_table(Q,_mem_sizes["Q"])
-if #W~=_mem_sizes["W"] or #C~=_mem_sizes["C"] or #R~=_mem_sizes["R"] or #D~=_mem_sizes["D"] or #Q~=_mem_sizes["Q"] then B("guard:memory-size") end
+if C~=_mem_refs.C or W~=_mem_refs.W or R~=_mem_refs.R or D~=_mem_refs.D or Q~=_mem_refs.Q or M~=_mem_refs.M then B("guard:memory-reference") end
+_mem_validate_table(W,_mem_sizes.W)
+_mem_validate_table(C,_mem_sizes.C)
+_mem_validate_table(R,_mem_sizes.R)
+_mem_validate_table(D,_mem_sizes.D)
+_mem_validate_table(Q,_mem_sizes.Q)
+if #W~=_mem_sizes.W or #C~=_mem_sizes.C or #R~=_mem_sizes.R or #D~=_mem_sizes.D or #Q~=_mem_sizes.Q then B("guard:memory-size") end
 if #R~=n or #D~=#C or #Q~=math.ceil(#D/QB) then B("guard:manifest-size") end
 local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
@@ -1871,7 +1652,7 @@ mapSeen[v]=true
 mapCount=mapCount+1
 mapSum=(mapSum+k*31+v*17)%4294967296
 end
-if mapCount~=_mem_sizes["M"] or mapSum~=MH then B("guard:map-integrity") end
+if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
 -- Cross-layer opcode-map seal: compare live contents to the independent
 -- generation-time snapshot as well as the legacy MH check.
 if mapCount~=_mem_map_count or mapSum~=_mem_map_sum then B("guard:map-manifest") end
@@ -1943,7 +1724,6 @@ end
 return true
 end
 @@V2C_CHECK@@
-@@MODULECHECK@@
 local function heartbeat()
 if not _armed then return end
 local n=#W
@@ -1954,22 +1734,17 @@ if x~=H then B("hb:header") end
 if K~=CH then B("hb:chain") end
 end
 local vcount=0
--- Full integrity scans traverse the complete instruction and payload arrays.
--- Keep the scan cadence sparse; lightweight state/heartbeat checks remain per block.
-local RECHECK_EVERY=(Z%121)+240
+local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
 _state_check()
-if _vxc_v2_failed then return end
 heartbeat()
-if _vxc_v2_failed then return end
 vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
 @@V2C_PERIODIC@@
 -- Re-roll interval so guard cadence is not a stable signature.
-RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%121)+240
+RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%29)+17
 end
 @@RECHECK@@
-if _vxc_v2_failed then return end
 end
 local sem,arg,txt
 local nsem,narg,ntxt
@@ -2539,7 +2314,6 @@ end
 local SBR={}
 local SCT={}
 local SRT={}
-local SVXERR={}
 -- Roblox Luau provides table.unpack; the fallback keeps Lua 5.1 compatible.
 local _vxc_unpack=(table and table.unpack) or unpack
 local function P(...)
@@ -2563,24 +2337,15 @@ end
 local function capture(scope)
 if scope==nil then return nil end
 local has={}
-local map={}
 for k,v in pairs(scope.has) do
-if v then
-has[k]=true
--- Copy name-to-cell bindings, not values: shadowing stays distinct while
--- closures continue to share updates to the same lexical local.
-map[k]=scope.map[k]
+if v then has[k]=true end
 end
-end
-return {parent=capture(scope.parent),has=has,map=map}
+return {parent=capture(scope.parent),has=has,map=scope.map}
 end
 local function lookup(scope,name)
 local s=scope
 while s do
-if s.has[name] then
-local cell=s.map[name]
-return type(cell)=="table" and cell.value or nil
-end
+if s.has[name] then return s.map[name] end
 s=s.parent
 end
 return E[name]
@@ -2588,19 +2353,14 @@ end
 local function assign_name(scope,name,value)
 local s=scope
 while s do
-if s.has[name] then
-local cell=s.map[name]
-if type(cell)~="table" then cell={value=nil}; s.map[name]=cell end
-cell.value=value
-return
-end
+if s.has[name] then s.map[name]=value return end
 s=s.parent
 end
 E[name]=value
 end
 local function declare(scope,name,value)
 scope.has[name]=true
-scope.map[name]={value=value}
+scope.map[name]=value
 end
 local function bin_op(op,a,b)
 if op==@@ADD@@ then return a+b end
@@ -2649,7 +2409,7 @@ va_flag=false
 }
 for i=1,#proto.p do
 s.has[proto.p[i]]=true
-s.map[proto.p[i]]={value=args[i]}
+s.map[proto.p[i]]=args[i]
 end
 if proto.v then
 local va={n=0}
@@ -2661,7 +2421,6 @@ s.va=va
 s.va_flag=true
 end
 local sig=eval_block(proto.b,s)
-if type(sig)=="table" and sig[1]==SVXERR then error(sig[2],0) end
 if type(sig)=="table" and sig[1]==SRT then return U(sig[2]) end
 if sig==SBR or sig==SCT then B("loop") end
 end
@@ -2801,8 +2560,7 @@ return nil
 elseif node.k==115 then
 declare(scope,node.n,nil)
 local fn=make_fn({p=node.p,v=node.v,b=node.b,cap=capture(scope)})
-local cell=scope.map[node.n]
-if type(cell)=="table" then cell.value=fn else scope.map[node.n]={value=fn} end
+scope.map[node.n]=fn
 return nil
 elseif node.k==114 then
 bind_func(node,scope)
@@ -2890,11 +2648,11 @@ B("stat")
 end
 eval_block=function(block,scope)
 periodic_recheck()
-if _vxc_v2_failed then return {SVXERR,"@@EPREFIX@@runtime integrity validation failed"} end
+if _vxc_v2_failed then return {SRT,{n=0}} end
 for i=1,#block.s do
-if _vxc_v2_failed then return {SVXERR,"@@EPREFIX@@runtime integrity validation failed"} end
+if _vxc_v2_failed then return {SRT,{n=0}} end
 local sig=eval_stat(block.s[i],scope)
-if _vxc_v2_failed then return {SVXERR,"@@EPREFIX@@runtime integrity validation failed"} end
+if _vxc_v2_failed then return {SRT,{n=0}} end
 if sig~=nil then return sig end
 end
 return nil
@@ -2931,18 +2689,7 @@ end
 for i=1,#D do
 D[i]=u32((D[i] or 0)+SK*97+i*51)
 end
--- Session-fold cell bytes so offline static extraction cannot recover plaintext.
--- G() requires both the static keystream and SK keystream (see decode above).
-for i=1,#C do
-local raw=C[i]
-if type(raw)=="table" then
-local sk=u32(SK*65599+i*257)
-for j=1,#raw do
-sk=u32(sk*1664525+1013904223+j)
-raw[j]=bxor(raw[j],sk%256)
-end
-end
-end
+-- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
 -- Build the session-keyed whole-stream digest; K follows executed words.
 CH=keyedSeed(SK,Z)
 for i=1,#W do
@@ -2954,16 +2701,9 @@ local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
+_state_commit()
 @@RUNGUARD@@
 check()
-if _vxc_v2_failed then return end
--- Commit the runtime-state seal only after every startup guard (RUNGUARD
--- and check()) has had a chance to run. Those guards may silently fold
--- tamper-poison into K/CH/Z (poisonOnTamper); committing before them meant
--- any such silent correction immediately contradicted the seal on the very
--- first read_tok() call and hard-crashed with "guard:runtime-state" even
--- though poisonOnTamper is supposed to degrade silently, not crash.
-_state_commit()
 loop_depth=0
 vararg_ok=true
 depth=0
@@ -2985,9 +2725,9 @@ local ast=parse_block({@@EOF@@},1)
 if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
 if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
-@@POSTPARSECHECK@@
+check()
+@@V2POST@@
 local sig=eval_block(ast,root)
-if type(sig)=="table" and sig[1]==SVXERR then error(sig[2],0) end
 -- One-shot payload: destroy instruction/string tables after the run so a
 -- second-pass dump (or post-run inspection) cannot re-read tokens/literals.
 _wipe()
@@ -3010,12 +2750,9 @@ end
     V2BLOCK: v2RuntimeLua,
     V2C_CHECK: v2CombinedCheckLua,
     V2C_PERIODIC: v2CombinedPeriodicLua,
-    POSTPARSECHECK: offlineV2
-      ? `if not _vxc_v2c_check() then error("${errorPrefix}offline-v2 integrity validation failed",0) end`
-      : "check()",
+    V2POST: offlineV2 ? "if not _vxc_v2c_check() then return end" : "",
     RECHECK: recheckLua,
     MAKEHB: makeHeartbeatLua,
-    MODULECHECK: modularRuntimeLua,
     ARGNONE: ARG_NONE,
     MAXDEPTH: MAX_DEPTH,
     AUTHURL: luaQuote(onlineAuth?.url || ""),
@@ -3254,9 +2991,6 @@ end`;
       "runtime-memory-dense-cardinality-validation",
       "opcode-map-reference-integrity-v3",
       "cross-layer-opcode-map-manifest-v3",
-      ...(shieldConfig.enabled && shieldConfig.executorCheck ? ["executor-runtime-compatibility-check"] : []),
-      ...(shieldConfig.enabled && shieldConfig.trapProtection ? ["vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity"] : []),
-      ...(shieldConfig.enabled ? ["modular-payload-validation", "modular-instruction-validation", "modular-opcode-validation", "modular-runtime-validation", "modular-entry-and-periodic-coordination"] : []),
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
       ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
@@ -3282,9 +3016,6 @@ end`;
       stringExposureReduction: true,
       runtimeMemoryIntegrity: true,
       multiLayerIntegrityV3: true,
-      executorCheck: Boolean(shieldConfig.enabled && shieldConfig.executorCheck),
-      trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
-      modularProtection: Boolean(shieldConfig.enabled),
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
@@ -3292,6 +3023,7 @@ end`;
       encryptedPayload: Boolean(shieldConfig.enabled && shieldConfig.encryptTables),
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
+      trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
