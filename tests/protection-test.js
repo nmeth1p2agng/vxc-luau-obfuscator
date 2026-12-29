@@ -41,10 +41,10 @@ test("normalizeProtection applies presets", () => {
   assert.equal(standard.antiDump, true);
   assert.equal(standard.antiDecompile, true);
   assert.equal(standard.poisonOnTamper, true);
-  assert.equal(standard.antiDebug, true);
+  assert.equal(standard.antiDebug, false);
 
   const strict = normalizeProtection({ preset: "strict" });
-  assert.equal(strict.antiDebug, true);
+  assert.equal(strict.antiDebug, false);
   assert.equal(strict.requireGame, true);
   assert.equal(strict.encryptTables, true);
   assert.equal(strict.autoKick, true);
@@ -62,7 +62,7 @@ test("normalizeProtection applies presets", () => {
   });
   assert.deepEqual(custom.lockPlace, [12345]);
   assert.deepEqual(custom.lockUser, [777]);
-  assert.equal(custom.antiDebug, true);
+  assert.equal(custom.antiDebug, false);
   assert.equal(custom.autoKick, true);
   assert.equal(custom.poisonOnTamper, true);
   assert.equal(custom.kickMessage, "Nope");
@@ -79,6 +79,20 @@ test("Executor Check stays disabled for every preset and ignores legacy enable f
     assert.equal(result.guardLayers.includes("executor-runtime-compatibility-check"), false);
     assert.equal(result.source.includes("_vxc_executor_check"), false);
     assert.equal(result.source.includes("unsupported runtime environment"), false);
+  }
+});
+
+test("Anti-debug probes stay disabled even when legacy config enables them", () => {
+  for (const preset of ["light", "standard", "strict"]) {
+    const config = normalizeProtection({ preset, antiDebug: true });
+    assert.equal(config.antiDebug, false);
+    const result = exportLuau(SAMPLE, { protection: { preset, antiDebug: true } });
+    assert.equal(result.transforms.antiDebug, false);
+    assert.equal(result.guardLayers.includes("timing-check"), false);
+    assert.equal(result.guardLayers.includes("nan-check"), false);
+    assert.equal(result.guardLayers.includes("guid-randomness-check"), false);
+    assert.equal(result.guardLayers.includes("anti-env-log"), false);
+    assert.doesNotMatch(result.source, /_vxc_envscan|_vxc_timing|_vxc_nancheck|_vxc_guidcheck|_vxc_envlog/);
   }
 });
 
@@ -201,7 +215,7 @@ test("tamper module binds the VM corruption closure and validates it before fail
 test("executor compatibility probes do not treat scheduler, RNG, or optional globals as tampering", () => {
   const result = exportLuau(SAMPLE, { protection: { preset: "standard" } });
   const source = result.source;
-  assert.ok(source.includes("local oks,s=pcall(math.sqrt,-1)"));
+  assert.equal(source.includes("local oks,s=pcall(math.sqrt,-1)"), false);
   assert.equal(source.includes('if type(print)~="function" or type(warn)~="function" then _fail(81) end'), false);
   assert.equal(source.includes("if dup>=8 then _fail(73) end"), false);
 });
@@ -313,7 +327,8 @@ test("protection layers are reported and plaintext instruction blob is gone", ()
   assert.equal(shielded.shield.version, SHIELD_VERSION);
   assert.ok(shielded.shield.layers.includes("encrypted-payload-blob"));
   assert.ok(shielded.shield.layers.includes("runtime-builtin-attestation"));
-  assert.ok(shielded.shield.layers.includes("anti-debug-hook-detection"));
+  assert.equal(shielded.shield.layers.includes("anti-debug-hook-detection"), false);
+  assert.equal(shielded.transforms.antiDebug, false);
   assert.ok(shielded.shield.layers.includes("poisoned-state"));
   assert.ok(shielded.shield.layers.includes("auto-kick-on-tamper"));
   assert.ok(shielded.shield.layers.includes("place-lock"));
