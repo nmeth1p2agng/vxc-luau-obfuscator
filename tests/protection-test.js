@@ -70,9 +70,10 @@ test("normalizeProtection applies presets", () => {
 });
 
 
-test("VXC Executor Environment Check is disabled for every preset and override", () => {
+test("Executor Check stays disabled for every preset and ignores legacy enable flags", () => {
   for (const preset of ["light", "standard", "strict"]) {
-    assert.equal(normalizeProtection({ preset }).executorCheck, false);
+    const config = normalizeProtection({ preset, executorCheck: true });
+    assert.equal(config.executorCheck, false);
     const result = exportLuau(SAMPLE, { protection: { preset, executorCheck: true } });
     assert.equal(result.transforms.executorCheck, false);
     assert.equal(result.guardLayers.includes("executor-runtime-compatibility-check"), false);
@@ -399,10 +400,12 @@ test("export API rejects invalid protection options", () => {
   assert.equal(bad.payload.success, false);
 });
 
-test("export API accepts top-level executorCheck option", () => {
+test("export API ignores legacy top-level executorCheck enable option", () => {
   const enabled = invokeHandler({ code: SAMPLE, executorCheck: true });
+  assert.equal(enabled.statusCode, 200);
   assert.equal(enabled.payload.transforms.executorCheck, false);
   const disabled = invokeHandler({ code: SAMPLE, executorCheck: false });
+  assert.equal(disabled.statusCode, 200);
   assert.equal(disabled.payload.transforms.executorCheck, false);
 });
 
