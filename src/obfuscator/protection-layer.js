@@ -25,7 +25,7 @@ const PRESETS = Object.freeze({
     antiDump: true,
     antiDecompile: true,
     trapProtection: true,
-    executorCheck: false,
+    executorCheck: true,
     antiHook: true,
     antiDebug: false,
     randomizeNames: false,
@@ -38,9 +38,9 @@ const PRESETS = Object.freeze({
     antiDump: true,
     antiDecompile: true,
     trapProtection: true,
-    executorCheck: false,
+    executorCheck: true,
     antiHook: true,
-    antiDebug: false,
+    antiDebug: true,
     randomizeNames: true,
     requireGame: false,
     autoKick: false,
@@ -51,9 +51,9 @@ const PRESETS = Object.freeze({
     antiDump: true,
     antiDecompile: true,
     trapProtection: true,
-    executorCheck: false,
+    executorCheck: true,
     antiHook: true,
-    antiDebug: false,
+    antiDebug: true,
     randomizeNames: true,
     requireGame: true,
     autoKick: true,
@@ -157,11 +157,9 @@ export function normalizeProtection(input) {
     antiDump: pick("antiDump"),
     antiDecompile: pick("antiDecompile"),
     trapProtection: pick("trapProtection"),
-    // Executor compatibility gating is intentionally disabled for runtime compatibility.
-    executorCheck: false,
+    executorCheck: pick("executorCheck"),
     antiHook: pick("antiHook"),
-    // Disabled globally: timing/environment probes were blocking valid runtimes.
-    antiDebug: false,
+    antiDebug: pick("antiDebug"),
     randomizeNames: pick("randomizeNames"),
     requireGame: pick("requireGame"),
     autoKick: pick("autoKick"),
@@ -495,7 +493,7 @@ export function buildPrologueLua(config, errorPrefix) {
 
   const parts = [];
   parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
-local _vxc_guard,_vxc_lock
+local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt
 local _vxc_at_ref=nil
 local function _vxc_at_bind()
