@@ -1771,7 +1771,7 @@ end
 -- This detects accidental/replacement/shape corruption; it is not tamper-proof
 -- against an attacker who can rewrite the generated runtime itself.
 local _mem_refs={C=C,W=W,R=R,D=D,Q=Q,M=M}
-local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q}
+local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q,M=63}
 -- Stage 8: snapshot the opcode map independently from its table reference.
 -- The order-independent sum complements the existing uniqueness/range checks.
 local function _mem_map_fingerprint(t)
@@ -1846,7 +1846,7 @@ mapSeen[v]=true
 mapCount=mapCount+1
 mapSum=(mapSum+k*31+v*17)%4294967296
 end
-if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
+if mapCount~=_mem_sizes.M or mapSum~=MH then B("guard:map-integrity") end
 -- Cross-layer opcode-map seal: compare live contents to the independent
 -- generation-time snapshot as well as the legacy MH check.
 if mapCount~=_mem_map_count or mapSum~=_mem_map_sum then B("guard:map-manifest") end
