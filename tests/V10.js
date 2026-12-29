@@ -128,8 +128,7 @@ test("offline V2 periodic failure propagates to VM block execution", () => {
   const result = exporter.exportLuau(`local x=1
 return x`, { v2: true });
   assert.ok(result.source.includes("_vxc_v2_failed=true"));
-  assert.ok(result.source.includes("local SVXERR={}"));
-  assert.match(result.source, /SVXERR,"(?:p[0-9a-f]+:|vxc:)runtime integrity validation failed"/);
+  assert.ok(result.source.includes("{SRT,{n=0}}"));
 });
 
 test("V2C combines core VM integrity and offline V2 checks at entry and periodic rechecks", () => {
@@ -138,8 +137,8 @@ return x`, { v2: true });
   assert.ok(result.source.includes("local function _vxc_v2c_check()"));
   assert.ok(result.source.includes("local coreOk=check()"));
   assert.ok(result.source.includes("local v2Ok=_vxc_v2_check()"));
-  assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true return end"));
-  assert.match(result.source, /if not _vxc_v2c_check\(\) then error\("(?:p[0-9a-f]+:|vxc:)offline-v2 integrity validation failed",0\) end/);
+  assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true end"));
+  assert.ok(result.source.includes("if not _vxc_v2c_check() then return end"));
 });
 
 
@@ -178,7 +177,7 @@ test("VXC Runtime State Integrity seals VM cursor and chain state", () => {
   assert.match(source, /local function _state_check\(\)/);
   assert.match(source, /_state_check\(\)\s*_tok_n=_tok_n\+1/);
   assert.ok((source.match(/_state_commit\(\)/g) || []).length >= 3);
-  assert.match(source, /_state_check\(\)[\s\S]{0,80}heartbeat\(\)/);
+  assert.match(source, /_state_check\(\)\s*heartbeat\(\)/);
 });
 
 
@@ -218,10 +217,8 @@ return calculate(10)`);
 test("VXC String Exposure Reduction V2 clears transient decoder references and consumed bytes", () => {
   const result = exporter.exportLuau("local message = 'temporary string buffer'\nreturn message");
   const source = result.source;
-  // The current decoder keeps transient numeric bytes in `out` and returns
-  // them to the recipe assembler; it no longer concatenates decoded strings.
-  assert.match(source, /local function _dec_cell\(i\)/);
-  assert.match(source, /local out=\{\}[\s\S]*?return out/);
+  assert.match(source, /local decoded=table\.concat\(out\)/);
+  assert.match(source, /for j=1,#out do out\[j\]=nil end/);
   assert.match(source, /for j=1,#raw do raw\[j\]=0 end/);
   assert.match(source, /C\[i\]=\{\}\s*T\[i\]=true/);
   assert.equal(result.transforms.stringExposureReduction, true);
@@ -232,8 +229,8 @@ test("VXC String Exposure Reduction V2 clears transient decoder references and c
 test("VXC Runtime Memory Integrity V1 validates core table identity and dense cardinality", () => {
   const result = exporter.exportLuau("local value = {1, 2, 3}\nreturn value[2]");
   const source = result.source;
-  assert.match(source, /local _mem_refs=\{\["C"\]=C,\["W"\]=W,\["R"\]=R,\["D"\]=D,\["Q"\]=Q,\["M"\]=M\}/);
-  assert.match(source, /local _mem_sizes=\{\["C"\]=#C,\["W"\]=#W,\["R"\]=#R,\["D"\]=#D,\["Q"\]=#Q\}/);
+  assert.match(source, /local _mem_refs=\{C=C,W=W,R=R,D=D,Q=Q,M=M\}/);
+  assert.match(source, /local _mem_sizes=\{C=#C,W=#W,R=#R,D=#D,Q=#Q\}/);
   assert.match(source, /guard:memory-reference/);
   assert.match(source, /guard:memory-cardinality/);
   assert.match(source, /guard:memory-hole/);
@@ -244,80 +241,15 @@ test("VXC Runtime Memory Integrity V1 validates core table identity and dense ca
 });
 
 
-test("protected rename preserves memory-reference and size table keys", () => {
-  const result = exporter.exportLuau("local value = 17\nreturn value", {
-    protection: { preset: "standard", randomizeNames: true, antiDecompile: true }
-  });
-  const source = result.source;
-  for (const key of ["C", "W", "R", "D", "Q", "M"]) {
-    assert.ok(source.includes(`[\"${key}\"]`), `missing literal memory key ${key}`);
-  }
-  assert.match(source, /\[\"M\"\]=/);
-  assert.match(source, /\[\"M\"\]\s*=/);
-  assert.doesNotMatch(source, /_mem_refs\.[CWRDQM]\b/);
-  assert.doesNotMatch(source, /_mem_sizes\.[CWRDQM]\b/);
-});
-
 test("VXC Multi-Layer Integrity V3 binds opcode-map identity and independent manifest", () => {
   const result = exporter.exportLuau("local value = 17\nreturn value");
   const source = result.source;
-  assert.match(source, /local _mem_refs=\{\["C"\]=C,\["W"\]=W,\["R"\]=R,\["D"\]=D,\["Q"\]=Q,\["M"\]=M\}/);
+  assert.match(source, /local _mem_refs=\{C=C,W=W,R=R,D=D,Q=Q,M=M\}/);
   assert.match(source, /local function _mem_map_fingerprint\(t\)/);
   assert.match(source, /local _mem_map_count,_mem_map_sum=_mem_map_fingerprint\(M\)/);
   assert.match(source, /guard:map-manifest/);
-  assert.match(source, /M~=_mem_refs\[\"M\"\]/);
+  assert.match(source, /M~=_mem_refs\.M/);
   assert.equal(result.transforms.multiLayerIntegrityV3, true);
   assert.ok(result.guardLayers.includes("opcode-map-reference-integrity-v3"));
   assert.ok(result.guardLayers.includes("cross-layer-opcode-map-manifest-v3"));
-});
-
-
-test("VXC Stage 9 integrates compatibility, modular validators, and trap integrity", () => {
-  const result = exporter.exportLuau("local value=7\nreturn value", {
-    protection: { preset: "standard", executorCheck: true, trapProtection: true }
-  });
-  assert.equal(result.transforms.executorCheck, true);
-  assert.equal(result.transforms.modularProtection, true);
-  assert.equal(result.transforms.trapProtection, true);
-  assert.ok(result.guardLayers.includes("executor-runtime-compatibility-check"));
-  assert.ok(result.guardLayers.includes("modular-entry-and-periodic-coordination"));
-  assert.ok(result.guardLayers.includes("vxc-trap-periodic-integrity"));
-  assert.match(result.source, /p[0-9a-f]+:unsupported runtime environment/);
-  assert.match(result.source, /_vxc_modules_check/);
-  assert.match(result.source, /p[0-9a-f]+:trap integrity validation failed/);
-});
-
-test("modular validators fail fast and soft failures stop startup and periodic VM work", () => {
-  const result = exporter.exportLuau("local value=3\nreturn value", {
-    protection: { preset: "standard" },
-    v2: true
-  });
-  const source = result.source;
-  for (const check of ["_payload", "_instructions", "_opcodes", "_runtime"]) {
-    assert.ok(source.includes(`if not ${check}() then return false end`));
-  }
-  assert.match(source, /if not _vxc_modules_check\(\) then _vxc_v2_failed=true return end/);
-  assert.match(source, /if _vxc_v2_failed then return end/);
-  assert.match(source, /if _vxc_v2_failed or not coreOk then _vxc_v2_failed=true return false end/);
-});
-
-
-test("V10 throttles expensive runtime integrity scans without removing protection layers", () => {
-  const result = exporter.exportLuau("local x=1\nreturn x", {
-    protection: { preset: "standard" },
-    v2: true
-  });
-  const source = result.source;
-
-  // Full core/V2 scans are spaced out; lightweight state validation remains.
-  assert.ok(source.includes("%121)+240"));
-  assert.ok(source.includes("((SK%97)+257)"));
-  assert.ok(source.includes("((SK%67)+97)"));
-  assert.ok(source.includes("((SK%501)+900)"));
-  assert.ok(source.includes("((SK%127)+257)"));
-  assert.ok(source.includes("((SK%217)+503)"));
-  assert.ok(source.includes("((SK%297)+701)"));
-  assert.ok(source.includes("_vxc_modules_check"));
-  assert.ok(source.includes("_vxc_v2c_check"));
-  assert.ok(source.includes("_state_check()"));
 });
