@@ -1027,8 +1027,7 @@ function chainStep(chain, pop, arg, index, salt) {
   return x;
 }
 
-function seal(text, index, salt) {
-  const bytes = Buffer.from(text, "utf8");
+function sealBytes(bytes, index, salt) {
   let key = u32(salt * index + 2654435769);
   const out = [];
   for (let j = 0; j < bytes.length; j++) {
@@ -1036,6 +1035,47 @@ function seal(text, index, salt) {
     out.push(bytes[j] ^ (key % 256));
   }
   return out;
+}
+
+function seal(text, index, salt) {
+  return sealBytes(Buffer.from(text, "utf8"), index, salt);
+}
+
+/** Split into 2–5 chunks so offline cell dump never yields a full literal. */
+function splitPayload(text, rng) {
+  const bytes = Buffer.from(String(text), "utf8");
+  if (bytes.length <= 1) return [bytes];
+  const chunks = [];
+  let i = 0;
+  while (i < bytes.length) {
+    const remain = bytes.length - i;
+    const sz = remain <= 2 ? remain : 1 + (rng() % Math.min(4, remain));
+    chunks.push(Buffer.from(bytes.subarray(i, i + sz)));
+    i += sz;
+  }
+  if (chunks.length === 1 && bytes.length > 2) {
+    const mid = 1 + (rng() % (bytes.length - 1));
+    return [Buffer.from(bytes.subarray(0, mid)), Buffer.from(bytes.subarray(mid))];
+  }
+  if (chunks.length > 5) {
+    const merged = [];
+    const group = Math.ceil(chunks.length / 5);
+    for (let g = 0; g < chunks.length; g += group) {
+      merged.push(Buffer.concat(chunks.slice(g, g + group)));
+    }
+    return merged;
+  }
+  return chunks;
+}
+
+/** Recipe bytes: [n:u8][idx1:u16LE]... — assembled only at runtime via G(). */
+function encodeRecipe(cellIndices) {
+  const buf = Buffer.alloc(1 + cellIndices.length * 2);
+  buf[0] = cellIndices.length & 0xff;
+  for (let i = 0; i < cellIndices.length; i++) {
+    buf.writeUInt16LE(cellIndices[i] & 0xffff, 1 + i * 2);
+  }
+  return buf;
 }
 
 function makeRng(seed) {
@@ -1054,6 +1094,8 @@ function buildProgram(tokens, seed) {
   const cells = [];
   const significant = tokens.filter((token) => token.type !== "eof");
 
+  // --- String protection: fragment + shuffle + recipe (no progress-gate) ---
+  const pending = [];
   for (let index = 0; index < significant.length; index++) {
     const token = significant[index];
     const semantic = tokenSemantic(token);
@@ -1061,13 +1103,67 @@ function buildProgram(tokens, seed) {
       throw new SyntaxError(`Unknown token '${token.value}'`);
     }
     const payload = tokenPayload(token);
-    let arg = ARG_NONE;
     if (payload !== null) {
-      cells.push(seal(payload, cells.length + 1, salt));
-      arg = cells.length;
+      pending.push({ semantic, chunks: splitPayload(payload, rng) });
+    } else {
+      pending.push({ semantic, chunks: null });
     }
+  }
+
+  const fragmentEntries = [];
+  const recipePlans = [];
+  for (let wi = 0; wi < pending.length; wi++) {
+    const item = pending[wi];
+    if (!item.chunks) {
+      words.push(null);
+      words[wi] = { semantic: item.semantic, arg: ARG_NONE };
+      continue;
+    }
+    const fragIds = [];
+    for (const chunk of item.chunks) {
+      fragIds.push(fragmentEntries.length);
+      fragmentEntries.push({ bytes: chunk });
+    }
+    recipePlans.push({ fragIds, wordIndex: wi });
     words.push(null);
-    words[index] = { semantic, arg };
+    words[wi] = { semantic: item.semantic, arg: -1 };
+  }
+
+  const rawCells = [];
+  for (const fr of fragmentEntries) {
+    rawCells.push({ kind: "frag", bytes: fr.bytes });
+  }
+  for (const plan of recipePlans) {
+    rawCells.push({ kind: "recipe", bytes: Buffer.alloc(1), plan });
+  }
+
+  const order = Array.from({ length: rawCells.length }, (_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = rng() % (i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  const oldToNew = new Array(rawCells.length);
+  order.forEach((oldIdx, newIdx) => {
+    oldToNew[oldIdx] = newIdx + 1;
+  });
+
+  for (let newIdx = 0; newIdx < order.length; newIdx++) {
+    const oldIdx = order[newIdx];
+    const entry = rawCells[oldIdx];
+    const cellIndex = newIdx + 1;
+    if (entry.kind === "frag") {
+      cells.push(sealBytes(entry.bytes, cellIndex, salt));
+    } else {
+      const mapped = entry.plan.fragIds.map((fid) => oldToNew[fid]);
+      cells.push(sealBytes(encodeRecipe(mapped), cellIndex, salt));
+      words[entry.plan.wordIndex].arg = cellIndex;
+    }
+  }
+
+  for (let wi = 0; wi < words.length; wi++) {
+    if (words[wi].arg === -1) {
+      throw new Error("Recipe arg was not assigned after cell shuffle");
+    }
   }
 
   const pops = [];
@@ -1510,25 +1606,48 @@ end
 @@PAYLOAD@@
 K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
+-- Low-level cell decrypt (static + session SK). Marks cell consumed.
+local function _dec_cell(i)
+local raw=C[i]
+if raw==nil or type(raw)~="table" or T[i] then return nil end
+local key=u32(Z*i+2654435769)
+local sk=u32(SK*65599+i*257)
+local out={}
+for j=1,#raw do
+key=u32(key*1664525+1013904223+(j-1))
+sk=u32(sk*1664525+1013904223+j)
+out[j]=bxor(raw[j],bxor(key%256,sk%256))
+end
+for j=1,#raw do raw[j]=0 end
+C[i]={}
+T[i]=true
+return out
+end
+-- G(i): i is a RECIPE cell. Decrypt recipe → assemble fragments → return string.
 local function G(i)
 if not _armed then
 _corrupt()
 if _vxc_mark then _vxc_mark(41) end
 return ""
 end
-local raw=C[i]
-if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
-local key=u32(Z*i+2654435769)
-local out={}
-for j=1,#raw do
-key=u32(key*1664525+1013904223+(j-1))
-out[j]=string.char(bxor(raw[j],key%256))
+local recipe=_dec_cell(i)
+if recipe==nil or #recipe<1 then B("cell-state") return "" end
+local nchunks=recipe[1]
+if nchunks<1 or nchunks>32 or #recipe<1+nchunks*2 then B("recipe") return "" end
+local parts={}
+for c=1,nchunks do
+local lo=recipe[1+(c-1)*2+1]
+local hi=recipe[1+(c-1)*2+2]
+local idx=lo+hi*256
+local frag=_dec_cell(idx)
+if frag==nil then B("frag") return "" end
+local chars={}
+for j=1,#frag do chars[j]=string.char(frag[j]) end
+parts[c]=table.concat(chars)
+for j=1,#frag do frag[j]=nil end
 end
-local decoded=table.concat(out)
--- Consume each payload cell once; keep only its integrity state, not ciphertext.
-C[i]={}
-T[i]=true
-return decoded
+for j=1,#recipe do recipe[j]=nil end
+return table.concat(parts)
 end
 -- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
 -- Independent instruction, payload, and opcode-map validation lanes.
@@ -2504,10 +2623,24 @@ end
 for i=1,#R do
 R[i]=u32((R[i] or 0)+SK*65599+i*257)
 end
-for i=1,#D do
+-- Session-fold cell ciphertext, then rebuild D digests so check() stays consistent.
+for i=1,#C do
+local raw=C[i]
+if type(raw)=="table" and #raw>0 then
+local sk=u32(SK*65599+i*257)
+for j=1,#raw do
+sk=u32(sk*1664525+1013904223+j)
+raw[j]=bxor(raw[j],sk%256)
+end
+local digest=(Z+i*97+0x51ed)%4294967296
+for j=1,#raw do
+digest=(digest*33+raw[j]+j*17)%4294967296
+end
+D[i]=u32(digest+SK*97+i*51)
+else
 D[i]=u32((D[i] or 0)+SK*97+i*51)
 end
--- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
+end
 -- Build the session-keyed whole-stream digest; K follows executed words.
 CH=keyedSeed(SK,Z)
 for i=1,#W do
@@ -2653,7 +2786,7 @@ export function protectWords(source, options = {}) {
     throw new TypeError("VXC Protection V2 is offline and cannot use onlineAuth.");
   }
 
-  const compileSource = `${debugDiagnosticsSource}\n${source}`;
+  const compileSource = source;
   const tokens = tokenize(compileSource);
   const significant = tokens.filter((token) => token.type !== "eof");
   if (significant.length > MAX_TOKENS) {
