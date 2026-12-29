@@ -78,7 +78,9 @@ test("VXC Executor Environment Check validates baseline runtime compatibility", 
   assert.equal(enabled.transforms.executorCheck, true);
   assert.ok(enabled.guardLayers.includes("executor-runtime-compatibility-check"));
   assert.ok(enabled.source.includes("_vxc_executor_check"));
-  assert.ok(enabled.source.includes("VXC: unsupported runtime environment"));
+  // The error-message prefix is per-compile randomized (not a literal "VXC:")
+  // so protected output never leaks a grep-able signature of the tool used.
+  assert.ok(enabled.source.includes("unsupported runtime environment"));
 
   const disabled = exportLuau(SAMPLE, {
     protection: { preset: "standard", executorCheck: false }
@@ -130,7 +132,9 @@ test("VXC Trap Protection emits independent canary checks at entry and during VM
   assert.ok(enabled.guardLayers.includes("vxc-trap-static-canary"));
   assert.ok(enabled.guardLayers.includes("vxc-trap-function-reference"));
   assert.ok(enabled.guardLayers.includes("vxc-trap-periodic-integrity"));
-  assert.ok(enabled.source.includes("VXC trap integrity validation failed"));
+  // Same reasoning as the executor check above: the prefix is randomized,
+  // so only the fixed suffix of the error message is checked here.
+  assert.ok(enabled.source.includes("trap integrity validation failed"));
   assert.match(enabled.source, /_q[a-z0-9]+/);
   assert.equal(enabled.source.includes("_vxc_trap_check"), false);
   assert.equal(enabled.source.includes("_trap_data"), false);
@@ -139,7 +143,7 @@ test("VXC Trap Protection emits independent canary checks at entry and during VM
     protection: { preset: "standard", trapProtection: false }
   });
   assert.equal(disabled.transforms.trapProtection, false);
-  assert.equal(disabled.source.includes("VXC trap integrity validation failed"), false);
+  assert.equal(disabled.source.includes("trap integrity validation failed"), false);
 });
 
 test("soft presets omit optional auto-kick runtime while strict preserves it", () => {
