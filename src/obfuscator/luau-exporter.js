@@ -1409,12 +1409,11 @@ NONE=${ARG_NONE}`;
 local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
-  // Executor compatibility checks are intentionally disabled.
-  const executorCompatibilityLua = "";
+  // Executor compatibility gating is disabled; do not emit a runtime check.
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
-  const completePrologueLua = [prologueLua, executorCompatibilityLua, trapProtectionLua]
+  const completePrologueLua = [prologueLua, trapProtectionLua]
     .filter(Boolean).join("\n");
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
