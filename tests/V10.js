@@ -121,7 +121,8 @@ test("timing stalls and executor debug hooks are not standalone failure conditio
   const result = exporter.exportLuau("return 1", { protection: { preset: "standard" } });
   assert.equal(result.source.includes("gethook"), false);
   assert.equal(result.source.includes("dt>1.5"), false);
-  assert.ok(result.source.includes("if dt<0 then _fail(52) end"));
+  assert.equal(result.transforms.antiDebug, false);
+  assert.equal(result.source.includes("if dt<0 then _fail(52) end"), false);
 });
 
 test("offline V2 periodic failure propagates to VM block execution", () => {
@@ -313,10 +314,10 @@ test("V10 throttles expensive runtime integrity scans without removing protectio
   assert.ok(source.includes("%121)+240"));
   assert.ok(source.includes("((SK%97)+257)"));
   assert.ok(source.includes("((SK%67)+97)"));
-  assert.ok(source.includes("((SK%501)+900)"));
-  assert.ok(source.includes("((SK%127)+257)"));
-  assert.ok(source.includes("((SK%217)+503)"));
-  assert.ok(source.includes("((SK%297)+701)"));
+  assert.equal(source.includes("((SK%501)+900)"), false);
+  assert.equal(source.includes("((SK%127)+257)"), false);
+  assert.equal(source.includes("((SK%217)+503)"), false);
+  assert.equal(source.includes("((SK%297)+701)"), false);
   assert.ok(source.includes("_vxc_modules_check"));
   assert.ok(source.includes("_vxc_v2c_check"));
   assert.ok(source.includes("_state_check()"));
