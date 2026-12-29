@@ -1406,7 +1406,7 @@ NONE=${ARG_NONE}`;
   const prologueLua = protectedMode
     ? buildPrologueLua(config, errorPrefix)
     : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
-local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
   const executorCompatibilityLua = protectedMode && config.executorCheck
@@ -1416,11 +1416,11 @@ if type(type)~="function" or type(pcall)~="function" or
 type(pairs)~="function" or type(ipairs)~="function" or
 type(error)~="function" or type(tostring)~="function" or
 type(table)~="table" or type(string)~="table" or type(math)~="table" then
-error("VXC: unsupported runtime environment",0)
+error("${errorPrefix}unsupported runtime environment",0)
 end
 if type(table.concat)~="function" or type(string.byte)~="function" or
 type(string.char)~="function" or type(math.floor)~="function" then
-error("VXC: unsupported runtime environment",0)
+error("${errorPrefix}unsupported runtime environment",0)
 end
 return true
 end`
@@ -1448,11 +1448,11 @@ end`
   const guardCalls = [];
   if (protectedMode) {
     guardCalls.push("_vxc_modules_check()");
-    if (config.executorCheck) guardCalls.push('if not _vxc_executor_check or not _vxc_executor_check() then error("VXC: unsupported runtime environment",0) end');
+    if (config.executorCheck) guardCalls.push(`if not _vxc_executor_check or not _vxc_executor_check() then error("${errorPrefix}unsupported runtime environment",0) end`);
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.antiDebug) {
       // Full env suite at run entry: debug + timing + NaN + GUID + env-log
-      guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
+      guardCalls.push("if _vxc_envscan then _vxc_envscan() end");
     }
     if (
       config.requireGame ||
@@ -1467,7 +1467,7 @@ end`
   }
   if (protectedMode && config.trapProtection) {
     const trapCheckName = getTrapProtectionNames(program.salt).check;
-    guardCalls.push(`if not ${trapCheckName} or not ${trapCheckName}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`);
+    guardCalls.push(`if not ${trapCheckName} or not ${trapCheckName}() then if _vxc_mark then _vxc_mark(91) end error("${errorPrefix}trap integrity validation failed",0) end`);
   }
   const runGuardLua = guardCalls.join("\n");
 
@@ -1480,7 +1480,6 @@ end`
   }
   if (protectedMode && config.antiDebug) {
     // Stagger heavy checks so they don't all run on the same tick.
-    recheckParts.push("if vcount%((SK%17)+19)==0 and _vxc_dbg then _vxc_dbg() end");
     recheckParts.push("if vcount%((SK%23)+29)==0 and _vxc_timing then _vxc_timing() end");
     recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
     recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
@@ -1491,7 +1490,7 @@ end`
   }
   if (protectedMode && config.trapProtection) {
     const trapCheckName = getTrapProtectionNames(program.salt).check;
-    recheckParts.push(`if vcount%((SK%31)+43)==0 and not ${trapCheckName}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`);
+    recheckParts.push(`if vcount%((SK%31)+43)==0 and not ${trapCheckName}() then if _vxc_mark then _vxc_mark(92) end error("${errorPrefix}trap integrity validation failed",0) end`);
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -1528,7 +1527,7 @@ end
     ? `local VXC_AUTH_URL=@@AUTHURL@@
 local VXC_AUTH_TICKET=@@AUTHTICKET@@
 local function vxc_online_authorize()
-  if type(VXC_AUTH_URL)~="string" or VXC_AUTH_URL=="" or type(VXC_AUTH_TICKET)~="string" or VXC_AUTH_TICKET=="" then error("VXC: online authorization configuration missing",0) end
+  if type(VXC_AUTH_URL)~="string" or VXC_AUTH_URL=="" or type(VXC_AUTH_TICKET)~="string" or VXC_AUTH_TICKET=="" then error("${errorPrefix}online authorization configuration missing",0) end
   local ok,result=pcall(function()
     local gameObject=game
     if gameObject==nil then error("game unavailable") end
@@ -1560,7 +1559,7 @@ local function vxc_online_authorize()
     if type(decoded)~="table" or decoded.valid~=true then error("authorization ticket invalid or expired") end
     return true
   end)
-  if not ok or result~=true then error("VXC online authorization failed: "..tostring(result),0) end
+  if not ok or result~=true then error("${errorPrefix}online authorization failed: "..tostring(result),0) end
   return true
 end
 `
@@ -1605,8 +1604,8 @@ end
 end
 local function vx_run(...)
 @@AUTHGATE@@
-@@V2BLOCK@@
 local _vxc_v2_failed=false
+@@V2BLOCK@@
 local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
 local pc=1
 local K=0
@@ -1662,6 +1661,7 @@ local _vxc_parsing=false
 local function B(m)
 if not _vxc_parsing and _vxc_soft and _vxc_mark then
 local code=type(m)=="number" and m or (type(m)=="string" and #m or 1)
+_vxc_v2_failed=true
 _vxc_mark(code)
 _corrupt()
 if _vxc_maybeFail then _vxc_maybeFail() end
@@ -1702,17 +1702,28 @@ return false
 end
 return true
 end
-local function bxor(a,b)
+local _bitlib=type(bit32)=="table" and bit32 or nil
+local function _bitop(a,b,mode)
+a=u32(a); b=u32(b)
+local fn=_bitlib and (mode==1 and _bitlib.band or mode==2 and _bitlib.bor or _bitlib.bxor)
+if type(fn)=="function" then
+local ok,v=pcall(fn,a,b)
+if ok and type(v)=="number" then return u32(v) end
+end
 local r,bit=0,1
-for _=1,8 do
+for _=1,32 do
 local aa,bb=a%2,b%2
-if aa~=bb then r=r+bit end
+local hit=(mode==1 and aa==1 and bb==1) or (mode==2 and (aa==1 or bb==1)) or (mode==3 and aa~=bb)
+if hit then r=r+bit end
 a=(a-aa)/2
 b=(b-bb)/2
 bit=bit*2
 end
-return r
+return u32(r)
 end
+local function _bit_and(a,b) return _bitop(a,b,1) end
+local function _bit_or(a,b) return _bitop(a,b,2) end
+local function bxor(a,b) return _bitop(a,b,3) end
 @@PAYLOAD@@
 K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
@@ -2511,6 +2522,7 @@ end
 local SBR={}
 local SCT={}
 local SRT={}
+local SVXERR={}
 -- Roblox Luau provides table.unpack; the fallback keeps Lua 5.1 compatible.
 local _vxc_unpack=(table and table.unpack) or unpack
 local function P(...)
@@ -2534,15 +2546,24 @@ end
 local function capture(scope)
 if scope==nil then return nil end
 local has={}
+local map={}
 for k,v in pairs(scope.has) do
-if v then has[k]=true end
+if v then
+has[k]=true
+-- Copy name-to-cell bindings, not values: shadowing stays distinct while
+-- closures continue to share updates to the same lexical local.
+map[k]=scope.map[k]
 end
-return {parent=capture(scope.parent),has=has,map=scope.map}
+end
+return {parent=capture(scope.parent),has=has,map=map}
 end
 local function lookup(scope,name)
 local s=scope
 while s do
-if s.has[name] then return s.map[name] end
+if s.has[name] then
+local cell=s.map[name]
+return type(cell)=="table" and cell.value or nil
+end
 s=s.parent
 end
 return E[name]
@@ -2550,14 +2571,19 @@ end
 local function assign_name(scope,name,value)
 local s=scope
 while s do
-if s.has[name] then s.map[name]=value return end
+if s.has[name] then
+local cell=s.map[name]
+if type(cell)~="table" then cell={value=nil}; s.map[name]=cell end
+cell.value=value
+return
+end
 s=s.parent
 end
 E[name]=value
 end
 local function declare(scope,name,value)
 scope.has[name]=true
-scope.map[name]=value
+scope.map[name]={value=value}
 end
 local function bin_op(op,a,b)
 if op==@@ADD@@ then return a+b end
@@ -2606,7 +2632,7 @@ va_flag=false
 }
 for i=1,#proto.p do
 s.has[proto.p[i]]=true
-s.map[proto.p[i]]=args[i]
+s.map[proto.p[i]]={value=args[i]}
 end
 if proto.v then
 local va={n=0}
@@ -2618,6 +2644,7 @@ s.va=va
 s.va_flag=true
 end
 local sig=eval_block(proto.b,s)
+if type(sig)=="table" and sig[1]==SVXERR then error(sig[2],0) end
 if type(sig)=="table" and sig[1]==SRT then return U(sig[2]) end
 if sig==SBR or sig==SCT then B("loop") end
 end
@@ -2757,7 +2784,8 @@ return nil
 elseif node.k==115 then
 declare(scope,node.n,nil)
 local fn=make_fn({p=node.p,v=node.v,b=node.b,cap=capture(scope)})
-scope.map[node.n]=fn
+local cell=scope.map[node.n]
+if type(cell)=="table" then cell.value=fn else scope.map[node.n]={value=fn} end
 return nil
 elseif node.k==114 then
 bind_func(node,scope)
@@ -2845,11 +2873,11 @@ B("stat")
 end
 eval_block=function(block,scope)
 periodic_recheck()
-if _vxc_v2_failed then return {SRT,{n=0}} end
+if _vxc_v2_failed then return {SVXERR,"@@EPREFIX@@runtime integrity validation failed"} end
 for i=1,#block.s do
-if _vxc_v2_failed then return {SRT,{n=0}} end
+if _vxc_v2_failed then return {SVXERR,"@@EPREFIX@@runtime integrity validation failed"} end
 local sig=eval_stat(block.s[i],scope)
-if _vxc_v2_failed then return {SRT,{n=0}} end
+if _vxc_v2_failed then return {SVXERR,"@@EPREFIX@@runtime integrity validation failed"} end
 if sig~=nil then return sig end
 end
 return nil
@@ -2936,6 +2964,7 @@ if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") e
 check()
 @@V2POST@@
 local sig=eval_block(ast,root)
+if type(sig)=="table" and sig[1]==SVXERR then error(sig[2],0) end
 -- One-shot payload: destroy instruction/string tables after the run so a
 -- second-pass dump (or post-run inspection) cannot re-read tokens/literals.
 _wipe()
@@ -2958,7 +2987,7 @@ end
     V2BLOCK: v2RuntimeLua,
     V2C_CHECK: v2CombinedCheckLua,
     V2C_PERIODIC: v2CombinedPeriodicLua,
-    V2POST: offlineV2 ? "if not _vxc_v2c_check() then return end" : "",
+    V2POST: offlineV2 ? `if not _vxc_v2c_check() then error("${errorPrefix}offline-v2 integrity validation failed",0) end` : "",
     RECHECK: recheckLua,
     MAKEHB: makeHeartbeatLua,
     MODULECHECK: modularRuntimeLua,
