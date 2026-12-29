@@ -559,28 +559,26 @@ end`);
 
   if (config.antiHook) {
     parts.push(`local _s={
+-- Compare only stable language primitives. Executors commonly wrap logging,
+-- RNG, and compatibility aliases; treating those wrappers as tampering caused
+-- false positives during startup and corrupted the VM before its first token.
 pcall=pcall,error=error,type=type,pairs=pairs,ipairs=ipairs,next=next,select=select,
-tostring=tostring,tonumber=tonumber,setmetatable=setmetatable,getmetatable=getmetatable,
-rawget=rawget,rawset=rawset,rawlen=rawlen,rawequal=rawequal,
-schar=string.char,sbyte=string.byte,ssub=string.sub,slen=string.len,sfind=string.find,
-sgsub=string.gsub,sformat=string.format,
-tconcat=table.concat,tinsert=table.insert,tremove=table.remove,tsort=table.sort,
-tunpack=(table.unpack or unpack),
-mfloor=math.floor,mabs=math.abs,mmin=math.min,mmax=math.max,
-mrandom=math.random,mrandseed=math.randomseed,
-print=print,warn=warn
+tostring=tostring,tonumber=tonumber,
+rawget=rawget,rawset=rawset,
+schar=string.char,sbyte=string.byte,ssub=string.sub,
+tconcat=table.concat,
+mfloor=math.floor
 }`);
     parts.push(`local function _guard()
+-- Keep checks focused on primitives the VM depends on directly. Optional
+-- executor-facing functions (print/warn, RNG, metatable helpers, unpack, etc.)
+-- are intentionally excluded because supported runtimes may wrap them.
 if pcall~=_s.pcall or error~=_s.error or type~=_s.type or pairs~=_s.pairs or ipairs~=_s.ipairs or next~=_s.next or select~=_s.select then _fail(11) end
-if tostring~=_s.tostring or tonumber~=_s.tonumber or setmetatable~=_s.setmetatable or getmetatable~=_s.getmetatable then _fail(12) end
-if rawget~=_s.rawget or rawset~=_s.rawset or rawlen~=_s.rawlen or rawequal~=_s.rawequal then _fail(13) end
-if string.char~=_s.schar or string.byte~=_s.sbyte or string.sub~=_s.ssub or string.len~=_s.slen then _fail(14) end
-if string.find~=_s.sfind or string.gsub~=_s.sgsub or string.format~=_s.sformat then _fail(15) end
-if table.concat~=_s.tconcat or table.insert~=_s.tinsert or table.remove~=_s.tremove or table.sort~=_s.tsort then _fail(16) end
-if (table.unpack or unpack)~=_s.tunpack then _fail(17) end
-if math.floor~=_s.mfloor or math.abs~=_s.mabs or math.min~=_s.mmin or math.max~=_s.mmax then _fail(18) end
-if math.random~=_s.mrandom then _fail(19) end
-if print~=_s.print or warn~=_s.warn then _fail(20) end
+if tostring~=_s.tostring or tonumber~=_s.tonumber then _fail(12) end
+if rawget~=_s.rawget or rawset~=_s.rawset then _fail(13) end
+if string.char~=_s.schar or string.byte~=_s.sbyte or string.sub~=_s.ssub then _fail(14) end
+if table.concat~=_s.tconcat then _fail(16) end
+if math.floor~=_s.mfloor then _fail(18) end
 end`);
     parts.push(`_vxc_guard=_guard`);
   }
