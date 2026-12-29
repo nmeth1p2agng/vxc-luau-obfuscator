@@ -272,16 +272,17 @@ test("VXC Multi-Layer Integrity V3 binds opcode-map identity and independent man
 });
 
 
-test("VXC Stage 9 integrates modular validators and trap integrity without executor checks", () => {
+test("Stage 9 keeps modular validators and trap integrity without Executor Check", () => {
   const result = exporter.exportLuau("local value=7\nreturn value", {
     protection: { preset: "standard", executorCheck: true, trapProtection: true }
   });
   assert.equal(result.transforms.executorCheck, false);
   assert.equal(result.transforms.modularProtection, true);
   assert.equal(result.transforms.trapProtection, true);
+  assert.equal(result.guardLayers.includes("executor-runtime-compatibility-check"), false);
   assert.ok(result.guardLayers.includes("modular-entry-and-periodic-coordination"));
   assert.ok(result.guardLayers.includes("vxc-trap-periodic-integrity"));
-  assert.doesNotMatch(result.source, /unsupported runtime environment|_vxc_executor_check/);
+  assert.doesNotMatch(result.source, /_vxc_executor_check|unsupported runtime environment/);
   assert.match(result.source, /_vxc_modules_check/);
   assert.match(result.source, /p[0-9a-f]+:trap integrity validation failed/);
 });
