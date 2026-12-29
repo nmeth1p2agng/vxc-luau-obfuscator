@@ -138,7 +138,7 @@ return x`, { v2: true });
   assert.ok(result.source.includes("local function _vxc_v2c_check()"));
   assert.ok(result.source.includes("local coreOk=check()"));
   assert.ok(result.source.includes("local v2Ok=_vxc_v2_check()"));
-  assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true end"));
+  assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true return end"));
   assert.match(result.source, /if not _vxc_v2c_check\(\) then error\("(?:p[0-9a-f]+:|vxc:)offline-v2 integrity validation failed",0\) end/);
 });
 
@@ -178,7 +178,7 @@ test("VXC Runtime State Integrity seals VM cursor and chain state", () => {
   assert.match(source, /local function _state_check\(\)/);
   assert.match(source, /_state_check\(\)\s*_tok_n=_tok_n\+1/);
   assert.ok((source.match(/_state_commit\(\)/g) || []).length >= 3);
-  assert.match(source, /_state_check\(\)\s*heartbeat\(\)/);
+  assert.match(source, /_state_check\(\)[\s\S]{0,80}heartbeat\(\)/);
 });
 
 
@@ -285,4 +285,18 @@ test("VXC Stage 9 integrates compatibility, modular validators, and trap integri
   assert.match(result.source, /p[0-9a-f]+:unsupported runtime environment/);
   assert.match(result.source, /_vxc_modules_check/);
   assert.match(result.source, /p[0-9a-f]+:trap integrity validation failed/);
+});
+
+test("modular validators fail fast and soft failures stop startup and periodic VM work", () => {
+  const result = exporter.exportLuau("local value=3\nreturn value", {
+    protection: { preset: "standard" },
+    v2: true
+  });
+  const source = result.source;
+  for (const check of ["_payload", "_instructions", "_opcodes", "_runtime"]) {
+    assert.ok(source.includes(`if not ${check}() then return false end`));
+  }
+  assert.match(source, /if not _vxc_modules_check\(\) then _vxc_v2_failed=true return end/);
+  assert.match(source, /if _vxc_v2_failed then return end/);
+  assert.match(source, /if _vxc_v2_failed or not coreOk then _vxc_v2_failed=true return false end/);
 });
