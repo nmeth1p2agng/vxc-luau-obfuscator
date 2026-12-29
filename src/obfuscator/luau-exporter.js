@@ -1771,7 +1771,7 @@ end
 -- This detects accidental/replacement/shape corruption; it is not tamper-proof
 -- against an attacker who can rewrite the generated runtime itself.
 local _mem_refs={C=C,W=W,R=R,D=D,Q=Q,M=M}
-local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q,M=63}
+local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q}
 -- Stage 8: snapshot the opcode map independently from its table reference.
 -- The order-independent sum complements the existing uniqueness/range checks.
 local function _mem_map_fingerprint(t)
@@ -1786,6 +1786,9 @@ end
 return count,sum
 end
 local _mem_map_count,_mem_map_sum=_mem_map_fingerprint(M)
+-- M is a keyed opcode map, not a dense array. Snapshot its actual entry count
+-- instead of assuming that its cardinality is always 63.
+_mem_sizes.M=_mem_map_count
 local function _mem_validate_table(t,expected)
 if type(t)~="table" or type(expected)~="number" or expected<0 then
 B("guard:memory-table")
