@@ -1409,22 +1409,8 @@ NONE=${ARG_NONE}`;
 local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt`;
 
-  const executorCompatibilityLua = protectedMode && config.executorCheck
-    ? `local function _vxc_executor_check()
--- Check required language primitives only; optional executor APIs are not requirements.
-if type(type)~="function" or type(pcall)~="function" or
-type(pairs)~="function" or type(ipairs)~="function" or
-type(error)~="function" or type(tostring)~="function" or
-type(table)~="table" or type(string)~="table" or type(math)~="table" then
-error("${errorPrefix}unsupported runtime environment",0)
-end
-if type(table.concat)~="function" or type(string.byte)~="function" or
-type(string.char)~="function" or type(math.floor)~="function" then
-error("${errorPrefix}unsupported runtime environment",0)
-end
-return true
-end`
-    : "";
+  // Executor compatibility checks are intentionally disabled.
+  const executorCompatibilityLua = "";
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
@@ -1451,7 +1437,6 @@ end`
     // A soft guard may return instead of throwing. Stop before the core check
     // or parser can continue with payload tables already marked as corrupt.
     guardCalls.push("if not _vxc_modules_check() then _vxc_v2_failed=true return end");
-    if (config.executorCheck) guardCalls.push(`if not _vxc_executor_check or not _vxc_executor_check() then error("${errorPrefix}unsupported runtime environment",0) end`);
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.antiDebug) {
       // Full env suite at run entry: debug + timing + NaN + GUID + env-log
@@ -3254,7 +3239,6 @@ end`;
       "runtime-memory-dense-cardinality-validation",
       "opcode-map-reference-integrity-v3",
       "cross-layer-opcode-map-manifest-v3",
-      ...(shieldConfig.enabled && shieldConfig.executorCheck ? ["executor-runtime-compatibility-check"] : []),
       ...(shieldConfig.enabled && shieldConfig.trapProtection ? ["vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity"] : []),
       ...(shieldConfig.enabled ? ["modular-payload-validation", "modular-instruction-validation", "modular-opcode-validation", "modular-runtime-validation", "modular-entry-and-periodic-coordination"] : []),
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
@@ -3282,7 +3266,7 @@ end`;
       stringExposureReduction: true,
       runtimeMemoryIntegrity: true,
       multiLayerIntegrityV3: true,
-      executorCheck: Boolean(shieldConfig.enabled && shieldConfig.executorCheck),
+      executorCheck: false,
       trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
       modularProtection: Boolean(shieldConfig.enabled),
       loadstring: false,
