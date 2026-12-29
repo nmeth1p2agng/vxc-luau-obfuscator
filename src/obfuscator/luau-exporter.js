@@ -1436,18 +1436,21 @@ end`
   const v2CombinedCheckLua = offlineV2
     ? `local function _vxc_v2c_check()
   local coreOk=check()
+  if _vxc_v2_failed or not coreOk then _vxc_v2_failed=true return false end
   local v2Ok=_vxc_v2_check()
-  if not coreOk or not v2Ok then _vxc_v2_failed=true return false end
+  if _vxc_v2_failed or not v2Ok then _vxc_v2_failed=true return false end
   return true
 end`
     : "";
   const v2CombinedPeriodicLua = offlineV2
-    ? "if not _vxc_v2c_check() then _vxc_v2_failed=true end"
+    ? "if not _vxc_v2c_check() then _vxc_v2_failed=true return end"
     : "check()";
 
   const guardCalls = [];
   if (protectedMode) {
-    guardCalls.push("_vxc_modules_check()");
+    // A soft guard may return instead of throwing. Stop before the core check
+    // or parser can continue with payload tables already marked as corrupt.
+    guardCalls.push("if not _vxc_modules_check() then _vxc_v2_failed=true return end");
     if (config.executorCheck) guardCalls.push(`if not _vxc_executor_check or not _vxc_executor_check() then error("${errorPrefix}unsupported runtime environment",0) end`);
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.antiDebug) {
@@ -1473,7 +1476,7 @@ end`
 
   const recheckParts = [];
   if (protectedMode) {
-    recheckParts.push("if vcount%((SK%29)+37)==0 then _vxc_modules_check() end");
+    recheckParts.push("if vcount%((SK%29)+37)==0 and not _vxc_modules_check() then _vxc_v2_failed=true return end");
   }
   if (protectedMode && config.antiHook) {
     recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
@@ -1496,29 +1499,36 @@ end`
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
   const modularRuntimeLua = protectedMode ? `local function _vxc_modules_check()
+local function _fail(reason)
+B(reason)
+return false
+end
 local function _payload()
-if type(C)~="table" or type(D)~="table" or type(Q)~="table" then B("module:payload") end
+if type(C)~="table" or type(D)~="table" or type(Q)~="table" then return _fail("module:payload") end
 return true
 end
 local function _instructions()
-if type(W)~="table" or type(R)~="table" or #W~=#R then B("module:instructions") end
+if type(W)~="table" or type(R)~="table" or #W~=#R then return _fail("module:instructions") end
 return true
 end
 local function _opcodes()
-if type(M)~="table" then B("module:opcodes") end
+if type(M)~="table" then return _fail("module:opcodes") end
 local n=0
 for k,v in pairs(M) do
-if type(k)~="number" or type(v)~="number" or v<1 or v>63 then B("module:opcodes") end
+if type(k)~="number" or type(v)~="number" or v<1 or v>63 then return _fail("module:opcodes") end
 n=n+1
 end
-if n<=0 then B("module:opcodes") end
+if n<=0 then return _fail("module:opcodes") end
 return true
 end
 local function _runtime()
-if type(T)~="table" or type(QB)~="number" or QB<1 then B("module:runtime") end
+if type(T)~="table" or type(QB)~="number" or QB<1 then return _fail("module:runtime") end
 return true
 end
-_payload(); _instructions(); _opcodes(); _runtime()
+if not _payload() then return false end
+if not _instructions() then return false end
+if not _opcodes() then return false end
+if not _runtime() then return false end
 return true
 end
 ` : "";
@@ -1945,7 +1955,9 @@ local vcount=0
 local RECHECK_EVERY=(Z%29)+23
 local function periodic_recheck()
 _state_check()
+if _vxc_v2_failed then return end
 heartbeat()
+if _vxc_v2_failed then return end
 vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
 @@V2C_PERIODIC@@
@@ -1953,6 +1965,7 @@ if vcount%RECHECK_EVERY==0 then
 RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%29)+17
 end
 @@RECHECK@@
+if _vxc_v2_failed then return end
 end
 local sem,arg,txt
 local nsem,narg,ntxt
@@ -2939,6 +2952,7 @@ end
 K=keyedSeed(SK,Z)
 @@RUNGUARD@@
 check()
+if _vxc_v2_failed then return end
 -- Commit the runtime-state seal only after every startup guard (RUNGUARD
 -- and check()) has had a chance to run. Those guards may silently fold
 -- tamper-poison into K/CH/Z (poisonOnTamper); committing before them meant
@@ -3273,7 +3287,6 @@ end`;
       encryptedPayload: Boolean(shieldConfig.enabled && shieldConfig.encryptTables),
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
-      trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
