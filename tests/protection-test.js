@@ -267,6 +267,21 @@ test("payload blob round-trips through the decoder", () => {
 });
 
 
+test("anti-decompile is present in the emitted encrypted VM payload", () => {
+  const sourceCode = "local privateIdentifier = 481; local privateText = \"vxc-private-payload-marker\"; return privateIdentifier, privateText";
+  const enabled = exportLuau(sourceCode, { protection: { preset: "standard", antiDecompile: true } });
+  const decoded = decodeShieldSource(enabled.source);
+
+  assert.equal(enabled.transforms.antiDecompile, true);
+  assert.ok(enabled.shield.layers.includes("tokenized-word-instruction-vm"));
+  assert.ok(enabled.shield.layers.includes("per-build-runtime-symbol-renaming"));
+  assert.equal(decoded.protected, true);
+  assert.ok(decoded.payload.wordCount > 0);
+  assert.ok(decoded.payload.words.length > 0);
+  assert.equal(enabled.source.includes("privateIdentifier"), false);
+  assert.equal(enabled.source.includes("vxc-private-payload-marker"), false);
+});
+
 test("anti-dump clears transient decoder buffers and anti-decompile randomizes runtime symbols", () => {
   const enabled = exportLuau(SAMPLE, { protection: { preset: "light" } });
   assert.equal(enabled.transforms.antiDump, true);
