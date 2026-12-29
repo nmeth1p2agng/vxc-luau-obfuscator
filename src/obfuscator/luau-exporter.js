@@ -1770,8 +1770,8 @@ end
 -- Keep private references and expected dense-array sizes for core VM storage.
 -- This detects accidental/replacement/shape corruption; it is not tamper-proof
 -- against an attacker who can rewrite the generated runtime itself.
-local _mem_refs={C=C,W=W,R=R,D=D,Q=Q,M=M}
-local _mem_sizes={C=#C,W=#W,R=#R,D=#D,Q=#Q}
+local _mem_refs={["C"]=C,["W"]=W,["R"]=R,["D"]=D,["Q"]=Q,["M"]=M}
+local _mem_sizes={["C"]=#C,["W"]=#W,["R"]=#R,["D"]=#D,["Q"]=#Q}
 -- Stage 8: snapshot the opcode map independently from its table reference.
 -- The order-independent sum complements the existing uniqueness/range checks.
 local function _mem_map_fingerprint(t)
@@ -1786,9 +1786,8 @@ end
 return count,sum
 end
 local _mem_map_count,_mem_map_sum=_mem_map_fingerprint(M)
--- M is a keyed opcode map, not a dense array. Snapshot its actual entry count
--- instead of assuming that its cardinality is always 63.
-_mem_sizes.M=_mem_map_count
+-- M is a sparse opcode dictionary, so store its cardinality separately.
+_mem_sizes["M"]=_mem_map_count
 local function _mem_validate_table(t,expected)
 if type(t)~="table" or type(expected)~="number" or expected<0 then
 B("guard:memory-table")
@@ -1834,13 +1833,13 @@ if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
 if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" or type(Q)~="table" or QB~=16 then B("guard:tables") end
 -- Verify identity and exact dense cardinality, not only Lua's undefined-on-holes #.
-if C~=_mem_refs.C or W~=_mem_refs.W or R~=_mem_refs.R or D~=_mem_refs.D or Q~=_mem_refs.Q or M~=_mem_refs.M then B("guard:memory-reference") end
-_mem_validate_table(W,_mem_sizes.W)
-_mem_validate_table(C,_mem_sizes.C)
-_mem_validate_table(R,_mem_sizes.R)
-_mem_validate_table(D,_mem_sizes.D)
-_mem_validate_table(Q,_mem_sizes.Q)
-if #W~=_mem_sizes.W or #C~=_mem_sizes.C or #R~=_mem_sizes.R or #D~=_mem_sizes.D or #Q~=_mem_sizes.Q then B("guard:memory-size") end
+if C~=_mem_refs["C"] or W~=_mem_refs["W"] or R~=_mem_refs["R"] or D~=_mem_refs["D"] or Q~=_mem_refs["Q"] or M~=_mem_refs["M"] then B("guard:memory-reference") end
+_mem_validate_table(W,_mem_sizes["W"])
+_mem_validate_table(C,_mem_sizes["C"])
+_mem_validate_table(R,_mem_sizes["R"])
+_mem_validate_table(D,_mem_sizes["D"])
+_mem_validate_table(Q,_mem_sizes["Q"])
+if #W~=_mem_sizes["W"] or #C~=_mem_sizes["C"] or #R~=_mem_sizes["R"] or #D~=_mem_sizes["D"] or #Q~=_mem_sizes["Q"] then B("guard:memory-size") end
 if #R~=n or #D~=#C or #Q~=math.ceil(#D/QB) then B("guard:manifest-size") end
 local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
@@ -1849,7 +1848,7 @@ mapSeen[v]=true
 mapCount=mapCount+1
 mapSum=(mapSum+k*31+v*17)%4294967296
 end
-if mapCount~=_mem_sizes.M or mapSum~=MH then B("guard:map-integrity") end
+if mapCount~=_mem_sizes["M"] or mapSum~=MH then B("guard:map-integrity") end
 -- Cross-layer opcode-map seal: compare live contents to the independent
 -- generation-time snapshot as well as the legacy MH check.
 if mapCount~=_mem_map_count or mapSum~=_mem_map_sum then B("guard:map-manifest") end
