@@ -1476,24 +1476,26 @@ end`
 
   const recheckParts = [];
   if (protectedMode) {
-    recheckParts.push("if vcount%((SK%29)+37)==0 and not _vxc_modules_check() then _vxc_v2_failed=true return end");
+    // Module validation scans the opcode map; avoid repeating it every few dozen AST blocks.
+    recheckParts.push("if vcount%((SK%97)+257)==0 and not _vxc_modules_check() then _vxc_v2_failed=true return end");
   }
   if (protectedMode && config.antiHook) {
-    recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
+    recheckParts.push("if vcount%((SK%67)+97)==0 and _vxc_guard then _vxc_guard() end");
   }
   if (protectedMode && config.antiDebug) {
     // Stagger heavy checks so they don't all run on the same tick.
-    recheckParts.push("if vcount%((SK%23)+29)==0 and _vxc_timing then _vxc_timing() end");
-    recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
-    recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
-    recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
+    // The timing probe performs a 25,000-iteration loop; run it much less often.
+    recheckParts.push("if vcount%((SK%501)+900)==0 and _vxc_timing then _vxc_timing() end");
+    recheckParts.push("if vcount%((SK%127)+257)==0 and _vxc_nancheck then _vxc_nancheck() end");
+    recheckParts.push("if vcount%((SK%217)+503)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
+    recheckParts.push("if vcount%((SK%297)+701)==0 and _vxc_envlog then _vxc_envlog() end");
   }
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
   if (protectedMode && config.trapProtection) {
     const trapCheckName = getTrapProtectionNames(program.salt).check;
-    recheckParts.push(`if vcount%((SK%31)+43)==0 and not ${trapCheckName}() then if _vxc_mark then _vxc_mark(92) end error("${errorPrefix}trap integrity validation failed",0) end`);
+    recheckParts.push(`if vcount%((SK%137)+307)==0 and not ${trapCheckName}() then if _vxc_mark then _vxc_mark(92) end error("${errorPrefix}trap integrity validation failed",0) end`);
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -1952,7 +1954,9 @@ if x~=H then B("hb:header") end
 if K~=CH then B("hb:chain") end
 end
 local vcount=0
-local RECHECK_EVERY=(Z%29)+23
+-- Full integrity scans traverse the complete instruction and payload arrays.
+-- Keep the scan cadence sparse; lightweight state/heartbeat checks remain per block.
+local RECHECK_EVERY=(Z%121)+240
 local function periodic_recheck()
 _state_check()
 if _vxc_v2_failed then return end
@@ -1962,7 +1966,7 @@ vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
 @@V2C_PERIODIC@@
 -- Re-roll interval so guard cadence is not a stable signature.
-RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%29)+17
+RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%121)+240
 end
 @@RECHECK@@
 if _vxc_v2_failed then return end
@@ -2981,8 +2985,7 @@ local ast=parse_block({@@EOF@@},1)
 if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
 if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
-check()
-@@V2POST@@
+@@POSTPARSECHECK@@
 local sig=eval_block(ast,root)
 if type(sig)=="table" and sig[1]==SVXERR then error(sig[2],0) end
 -- One-shot payload: destroy instruction/string tables after the run so a
@@ -3007,7 +3010,9 @@ end
     V2BLOCK: v2RuntimeLua,
     V2C_CHECK: v2CombinedCheckLua,
     V2C_PERIODIC: v2CombinedPeriodicLua,
-    V2POST: offlineV2 ? `if not _vxc_v2c_check() then error("${errorPrefix}offline-v2 integrity validation failed",0) end` : "",
+    POSTPARSECHECK: offlineV2
+      ? `if not _vxc_v2c_check() then error("${errorPrefix}offline-v2 integrity validation failed",0) end`
+      : "check()",
     RECHECK: recheckLua,
     MAKEHB: makeHeartbeatLua,
     MODULECHECK: modularRuntimeLua,
