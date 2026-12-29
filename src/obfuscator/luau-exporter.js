@@ -2937,9 +2937,15 @@ local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
-_state_commit()
 @@RUNGUARD@@
 check()
+-- Commit the runtime-state seal only after every startup guard (RUNGUARD
+-- and check()) has had a chance to run. Those guards may silently fold
+-- tamper-poison into K/CH/Z (poisonOnTamper); committing before them meant
+-- any such silent correction immediately contradicted the seal on the very
+-- first read_tok() call and hard-crashed with "guard:runtime-state" even
+-- though poisonOnTamper is supposed to degrade silently, not crash.
+_state_commit()
 loop_depth=0
 vararg_ok=true
 depth=0
