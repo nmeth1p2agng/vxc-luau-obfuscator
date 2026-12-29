@@ -70,23 +70,15 @@ test("normalizeProtection applies presets", () => {
 });
 
 
-test("VXC Executor Environment Check validates baseline runtime compatibility", () => {
-  const standard = normalizeProtection({ preset: "standard" });
-  assert.equal(standard.executorCheck, true);
-
-  const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
-  assert.equal(enabled.transforms.executorCheck, true);
-  assert.ok(enabled.guardLayers.includes("executor-runtime-compatibility-check"));
-  assert.ok(enabled.source.includes("_vxc_executor_check"));
-  // The error-message prefix is per-compile randomized (not a literal "VXC:")
-  // so protected output never leaks a grep-able signature of the tool used.
-  assert.ok(enabled.source.includes("unsupported runtime environment"));
-
-  const disabled = exportLuau(SAMPLE, {
-    protection: { preset: "standard", executorCheck: false }
-  });
-  assert.equal(disabled.transforms.executorCheck, false);
-  assert.equal(disabled.source.includes("_vxc_executor_check"), false);
+test("VXC Executor Environment Check is disabled for every preset and override", () => {
+  for (const preset of ["light", "standard", "strict"]) {
+    assert.equal(normalizeProtection({ preset }).executorCheck, false);
+    const result = exportLuau(SAMPLE, { protection: { preset, executorCheck: true } });
+    assert.equal(result.transforms.executorCheck, false);
+    assert.equal(result.guardLayers.includes("executor-runtime-compatibility-check"), false);
+    assert.equal(result.source.includes("_vxc_executor_check"), false);
+    assert.equal(result.source.includes("unsupported runtime environment"), false);
+  }
 });
 
 test("VXC Trap Protection is enabled by default and can be explicitly disabled", () => {
@@ -409,7 +401,7 @@ test("export API rejects invalid protection options", () => {
 
 test("export API accepts top-level executorCheck option", () => {
   const enabled = invokeHandler({ code: SAMPLE, executorCheck: true });
-  assert.equal(enabled.payload.transforms.executorCheck, true);
+  assert.equal(enabled.payload.transforms.executorCheck, false);
   const disabled = invokeHandler({ code: SAMPLE, executorCheck: false });
   assert.equal(disabled.payload.transforms.executorCheck, false);
 });
