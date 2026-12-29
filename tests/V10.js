@@ -128,7 +128,8 @@ test("offline V2 periodic failure propagates to VM block execution", () => {
   const result = exporter.exportLuau(`local x=1
 return x`, { v2: true });
   assert.ok(result.source.includes("_vxc_v2_failed=true"));
-  assert.ok(result.source.includes("{SRT,{n=0}}"));
+  assert.ok(result.source.includes("local SVXERR={}"));
+  assert.match(result.source, /SVXERR,"(?:p[0-9a-f]+:|vxc:)runtime integrity validation failed"/);
 });
 
 test("V2C combines core VM integrity and offline V2 checks at entry and periodic rechecks", () => {
@@ -138,7 +139,7 @@ return x`, { v2: true });
   assert.ok(result.source.includes("local coreOk=check()"));
   assert.ok(result.source.includes("local v2Ok=_vxc_v2_check()"));
   assert.ok(result.source.includes("if not _vxc_v2c_check() then _vxc_v2_failed=true end"));
-  assert.ok(result.source.includes("if not _vxc_v2c_check() then return end"));
+  assert.match(result.source, /if not _vxc_v2c_check\(\) then error\("(?:p[0-9a-f]+:|vxc:)offline-v2 integrity validation failed",0\) end/);
 });
 
 
@@ -281,7 +282,7 @@ test("VXC Stage 9 integrates compatibility, modular validators, and trap integri
   assert.ok(result.guardLayers.includes("executor-runtime-compatibility-check"));
   assert.ok(result.guardLayers.includes("modular-entry-and-periodic-coordination"));
   assert.ok(result.guardLayers.includes("vxc-trap-periodic-integrity"));
-  assert.match(result.source, /VXC: unsupported runtime environment/);
+  assert.match(result.source, /p[0-9a-f]+:unsupported runtime environment/);
   assert.match(result.source, /_vxc_modules_check/);
-  assert.match(result.source, /VXC trap integrity validation failed/);
+  assert.match(result.source, /p[0-9a-f]+:trap integrity validation failed/);
 });
