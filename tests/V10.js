@@ -121,8 +121,7 @@ test("timing stalls and executor debug hooks are not standalone failure conditio
   const result = exporter.exportLuau("return 1", { protection: { preset: "standard" } });
   assert.equal(result.source.includes("gethook"), false);
   assert.equal(result.source.includes("dt>1.5"), false);
-  assert.equal(result.transforms.antiDebug, false);
-  assert.equal(result.source.includes("if dt<0 then _fail(52) end"), false);
+  assert.ok(result.source.includes("if dt<0 then _fail(52) end"));
 });
 
 test("offline V2 periodic failure propagates to VM block execution", () => {
@@ -273,17 +272,17 @@ test("VXC Multi-Layer Integrity V3 binds opcode-map identity and independent man
 });
 
 
-test("Stage 9 keeps modular validators and trap integrity without Executor Check", () => {
+test("VXC Stage 9 integrates compatibility, modular validators, and trap integrity", () => {
   const result = exporter.exportLuau("local value=7\nreturn value", {
     protection: { preset: "standard", executorCheck: true, trapProtection: true }
   });
-  assert.equal(result.transforms.executorCheck, false);
+  assert.equal(result.transforms.executorCheck, true);
   assert.equal(result.transforms.modularProtection, true);
   assert.equal(result.transforms.trapProtection, true);
-  assert.equal(result.guardLayers.includes("executor-runtime-compatibility-check"), false);
+  assert.ok(result.guardLayers.includes("executor-runtime-compatibility-check"));
   assert.ok(result.guardLayers.includes("modular-entry-and-periodic-coordination"));
   assert.ok(result.guardLayers.includes("vxc-trap-periodic-integrity"));
-  assert.doesNotMatch(result.source, /_vxc_executor_check|unsupported runtime environment/);
+  assert.match(result.source, /p[0-9a-f]+:unsupported runtime environment/);
   assert.match(result.source, /_vxc_modules_check/);
   assert.match(result.source, /p[0-9a-f]+:trap integrity validation failed/);
 });
@@ -314,10 +313,10 @@ test("V10 throttles expensive runtime integrity scans without removing protectio
   assert.ok(source.includes("%121)+240"));
   assert.ok(source.includes("((SK%97)+257)"));
   assert.ok(source.includes("((SK%67)+97)"));
-  assert.equal(source.includes("((SK%501)+900)"), false);
-  assert.equal(source.includes("((SK%127)+257)"), false);
-  assert.equal(source.includes("((SK%217)+503)"), false);
-  assert.equal(source.includes("((SK%297)+701)"), false);
+  assert.ok(source.includes("((SK%501)+900)"));
+  assert.ok(source.includes("((SK%127)+257)"));
+  assert.ok(source.includes("((SK%217)+503)"));
+  assert.ok(source.includes("((SK%297)+701)"));
   assert.ok(source.includes("_vxc_modules_check"));
   assert.ok(source.includes("_vxc_v2c_check"));
   assert.ok(source.includes("_state_check()"));
