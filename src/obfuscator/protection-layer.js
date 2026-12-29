@@ -493,7 +493,7 @@ export function buildPrologueLua(config, errorPrefix) {
 
   const parts = [];
   parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
-local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_corrupt
 local _vxc_at_ref=nil
 local function _vxc_at_bind()
@@ -542,6 +542,10 @@ end`);
 
   if (poison) {
     parts.push(`local function _fail(_c)
+if type(_vxc_at_ref)~="function" then
+if _vxc_soft then return end
+error("integrity",0)
+end
 if not _vxc_at_verify() then error("integrity",0) end
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
 if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
@@ -549,6 +553,10 @@ ${autoKick ? "_maybeFail()" : ""}
 end`);
   } else {
     parts.push(`local function _fail(_c)
+if type(_vxc_at_ref)~="function" then
+if _vxc_soft then return end
+error("integrity",0)
+end
 if not _vxc_at_verify() then error("integrity",0) end
 _mark(type(_c)=="number" and _c or (type(_c)=="string" and #_c or 1))
 if type(_vxc_corrupt)=="function" then pcall(_vxc_corrupt) end
@@ -573,38 +581,19 @@ mfloor=math.floor
 -- Keep checks focused on primitives the VM depends on directly. Optional
 -- executor-facing functions (print/warn, RNG, metatable helpers, unpack, etc.)
 -- are intentionally excluded because supported runtimes may wrap them.
-if pcall~=_s.pcall or error~=_s.error or type~=_s.type or pairs~=_s.pairs or ipairs~=_s.ipairs or next~=_s.next or select~=_s.select then _fail(11) end
-if tostring~=_s.tostring or tonumber~=_s.tonumber then _fail(12) end
-if rawget~=_s.rawget or rawset~=_s.rawset then _fail(13) end
-if string.char~=_s.schar or string.byte~=_s.sbyte or string.sub~=_s.ssub then _fail(14) end
-if table.concat~=_s.tconcat then _fail(16) end
-if math.floor~=_s.mfloor then _fail(18) end
+if pcall~=_s.pcall or error~=_s.error or type~=_s.type or pairs~=_s.pairs or ipairs~=_s.ipairs or next~=_s.next or select~=_s.select then _fail(11); return end
+if tostring~=_s.tostring or tonumber~=_s.tonumber then _fail(12); return end
+if rawget~=_s.rawget or rawset~=_s.rawset then _fail(13); return end
+if string.char~=_s.schar or string.byte~=_s.sbyte or string.sub~=_s.ssub then _fail(14); return end
+if table.concat~=_s.tconcat then _fail(16); return end
+if math.floor~=_s.mfloor then _fail(18); return end
 end`);
     parts.push(`_vxc_guard=_guard`);
   }
 
   if (config.antiDebug) {
-    // --- Debug surface ---
-    parts.push(`local function _dbg()
-local _d
-do
-local ok,v=pcall(function() return rawget(_G,"debug") end)
-if ok then _d=v end
-if _d==nil then
-ok,v=pcall(function() return debug end)
-if ok then _d=v end
-end
-end
-if type(_d)=="table" then
--- Executor-managed debug hooks are not reliable tamper indicators.
--- Do not fail merely because gethook reports an installed hook.
--- Inspection API presence is also not proof of tampering.
--- Deliberately do not inspect getconstants/getproto/getupvalue/getinfo/getlocal.
-end
--- Executor environment helpers are not proof of debugging or tampering.
--- In particular, getgenv/getrenv are also used by the VM environment resolver.
-end
-_vxc_dbg=_dbg`);
+    // Debug-library probes are intentionally omitted: debug APIs vary across
+    // Roblox executors and their presence is not a reliable tamper signal.
 
     // --- Timing check (debugger step-through slows tight loops) ---
     // Threshold is intentionally lenient to avoid phone false-positives.
@@ -681,7 +670,6 @@ _vxc_envlog=_envlog`);
 
     // Combined env scan used by periodic recheck
     parts.push(`local function _envscan()
-_dbg()
 _timing()
 _nancheck()
 _guidcheck()
