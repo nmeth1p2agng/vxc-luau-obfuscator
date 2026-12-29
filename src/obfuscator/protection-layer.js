@@ -157,7 +157,8 @@ export function normalizeProtection(input) {
     antiDump: pick("antiDump"),
     antiDecompile: pick("antiDecompile"),
     trapProtection: pick("trapProtection"),
-    executorCheck: false, // Disabled globally to avoid runtime compatibility false positives.
+    // Executor compatibility gating is intentionally disabled for runtime compatibility.
+    executorCheck: false,
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
     randomizeNames: pick("randomizeNames"),
