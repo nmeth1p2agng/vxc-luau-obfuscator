@@ -300,3 +300,24 @@ test("modular validators fail fast and soft failures stop startup and periodic V
   assert.match(source, /if _vxc_v2_failed then return end/);
   assert.match(source, /if _vxc_v2_failed or not coreOk then _vxc_v2_failed=true return false end/);
 });
+
+
+test("V10 throttles expensive runtime integrity scans without removing protection layers", () => {
+  const result = exporter.exportLuau("local x=1\nreturn x", {
+    protection: { preset: "standard" },
+    v2: true
+  });
+  const source = result.source;
+
+  // Full core/V2 scans are spaced out; lightweight state validation remains.
+  assert.ok(source.includes("%121)+240"));
+  assert.ok(source.includes("((SK%97)+257)"));
+  assert.ok(source.includes("((SK%67)+97)"));
+  assert.ok(source.includes("((SK%501)+900)"));
+  assert.ok(source.includes("((SK%127)+257)"));
+  assert.ok(source.includes("((SK%217)+503)"));
+  assert.ok(source.includes("((SK%297)+701)"));
+  assert.ok(source.includes("_vxc_modules_check"));
+  assert.ok(source.includes("_vxc_v2c_check"));
+  assert.ok(source.includes("_state_check()"));
+});
