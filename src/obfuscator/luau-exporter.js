@@ -1406,7 +1406,7 @@ NONE=${ARG_NONE}`;
   const prologueLua = protectedMode
     ? buildPrologueLua(config, errorPrefix)
     : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
-local _vxc_guard,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_guard,_vxc_lock
 local _vxc_corrupt`;
 
   // Executor compatibility gating is disabled; do not emit a runtime check.
