@@ -29,6 +29,7 @@ const PRESETS = Object.freeze({
     antiHook: true,
     antiDebug: false,
     randomizeNames: false,
+    concealProtection: true,
     requireGame: false,
     autoKick: false,
     poisonOnTamper: false,
@@ -43,6 +44,7 @@ const PRESETS = Object.freeze({
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
+    concealProtection: true,
     requireGame: false,
     autoKick: false,
     poisonOnTamper: true,
@@ -57,6 +59,7 @@ const PRESETS = Object.freeze({
     antiHook: true,
     antiDebug: true,
     randomizeNames: true,
+    concealProtection: true,
     requireGame: true,
     autoKick: true,
     poisonOnTamper: true,
@@ -83,7 +86,11 @@ const RENAME_CANDIDATES = Object.freeze([
   "timing", "nancheck", "guidcheck", "envlog", "envscan",
   "_map", "_chunks", "_ci", "_cur", "_cn", "_acc", "_bits",
   "_n", "_v", "_d", "_x", "_p", "_rb", "_tl", "_tag", "_tb", "_S",
-  "_armed", "_tok_n", "_check_n", "_wipe", "_run"
+  "_armed", "_tok_n", "_check_n", "_wipe", "_run",
+  "_vxc_at_ref", "_vxc_at_bind", "_vxc_at_verify", "_vxc_executorcheck",
+  "_vxc_modules_check", "_vxc_v2c_check", "_vxc_parsing", "_vxc_soft",
+  "_vxc_corrupt", "_vxc_mark", "_vxc_lock", "coreOk", "v2Ok",
+  "opcodeCheck", "payloadCheck", "runtimeCheck", "instructionCheck"
 ]);
 
 function toIntList(value, name) {
@@ -164,6 +171,7 @@ export function normalizeProtection(input) {
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
     randomizeNames: pick("randomizeNames"),
+    concealProtection: pick("concealProtection"),
     requireGame: pick("requireGame"),
     autoKick: pick("autoKick"),
     poisonOnTamper: pick("poisonOnTamper"),
