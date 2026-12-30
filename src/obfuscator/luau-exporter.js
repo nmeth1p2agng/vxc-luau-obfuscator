@@ -1526,6 +1526,7 @@ local SK=0
 local _armed=false
 local _tok_n=0
 local _check_n=0
+local _state_stamp=0
 local function _wipe()
 if type(W)=="table" then for i=1,#W do W[i]=0 end end
 if type(C)=="table" then for i=1,#C do C[i]={0} end end
@@ -1539,6 +1540,7 @@ pc=1
 _armed=false
 _tok_n=0
 _check_n=0
+_state_stamp=0
 end
 local function _corrupt()
 -- Silent full-state corruption (no descriptive error, no oracle).
@@ -1603,6 +1605,24 @@ bit=bit*2
 end
 return r
 end
+-- Runtime state guard: detects external mutation of PC/chain/session key.
+-- Only tracks values that the VM itself updates in lockstep with _state_commit.
+local function _state_value()
+local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+K*3+CH)
+x=u32(x*33+pc*7+_tok_n*11+K%65521)
+return x
+end
+local function _state_commit()
+_state_stamp=_state_value()
+end
+local function _state_check()
+if not _armed then return true end
+if type(_state_stamp)~="number" or _state_stamp==0 or _state_stamp~=_state_value() then
+B("guard:runtime-state")
+return false
+end
+return true
+end
 @@PAYLOAD@@
 K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
@@ -1630,6 +1650,7 @@ _corrupt()
 if _vxc_mark then _vxc_mark(41) end
 return ""
 end
+if not _state_check() then return "" end
 local recipe=_dec_cell(i)
 if recipe==nil or #recipe<1 then B("cell-state") return "" end
 local nchunks=recipe[1]
@@ -1662,6 +1683,7 @@ _wipe()
 B("guard:session")
 return
 end
+if not _state_check() then return false end
 local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
@@ -1731,6 +1753,7 @@ end
 @@V2C_CHECK@@
 local function heartbeat()
 if not _armed then return end
+if not _state_check() then return end
 local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
@@ -1766,6 +1789,7 @@ _corrupt()
 if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
 end
+if not _state_check() then return @@EOF@@,NONE,nil end
 _tok_n=_tok_n+1
 -- Dump scripts typically linear-scan every word without parser interleaving.
 -- Legitimate parse also scans linearly, so we only trip on extreme multiples
@@ -1778,6 +1802,7 @@ return @@EOF@@,NONE,nil
 end
 if pc>#W then
 if K~=CH then B("chain-runtime") end
+_state_commit()
 return @@EOF@@,NONE,nil
 end
 local w=W[pc]
@@ -1793,6 +1818,7 @@ local s=M[pop]
 if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
 pc=pc+1
+_state_commit()
 local text=nil
 if a~=NONE then text=G(a) end
 return s,a,text
@@ -2652,6 +2678,7 @@ local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
+_state_commit()
 @@RUNGUARD@@
 check()
 loop_depth=0
