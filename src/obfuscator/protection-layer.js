@@ -1,10 +1,4 @@
 import { createHash } from "node:crypto";
-import {
-  buildOpaqueGuardsLua,
-  buildObscuraEnvExtraLua,
-  OBSCURA_GUARD_VERSION
-} from "./obscura-guards.js";
-import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.js";
 
 /**
  * VXC SHIELD — Luau runtime protection layer.
@@ -23,7 +17,7 @@ import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.j
  *   8. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.7.0";
+export const SHIELD_VERSION = "1.5.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -37,7 +31,8 @@ const PRESETS = Object.freeze({
     randomizeNames: false,
     requireGame: false,
     autoKick: false,
-    poisonOnTamper: false
+    poisonOnTamper: false,
+    deadCode: false
   }),
   standard: Object.freeze({
     encryptTables: true,
@@ -50,7 +45,8 @@ const PRESETS = Object.freeze({
     randomizeNames: true,
     requireGame: false,
     autoKick: false,
-    poisonOnTamper: true
+    poisonOnTamper: true,
+    deadCode: true
   }),
   strict: Object.freeze({
     encryptTables: true,
@@ -63,7 +59,8 @@ const PRESETS = Object.freeze({
     randomizeNames: true,
     requireGame: true,
     autoKick: true,
-    poisonOnTamper: true
+    poisonOnTamper: true,
+    deadCode: true
   })
 });
 
@@ -170,6 +167,7 @@ export function normalizeProtection(input) {
     requireGame: pick("requireGame"),
     autoKick: pick("autoKick"),
     poisonOnTamper: pick("poisonOnTamper"),
+    deadCode: pick("deadCode"),
     lockPlace: toIntList(raw.lockPlace, "lockPlace"),
     lockUser: toIntList(raw.lockUser, "lockUser"),
     watermark,
@@ -256,6 +254,10 @@ function packProgram(program, tag) {
   }
 
   for (const check of program.cellChecks) u32(check);
+
+  u8(program.blockSize);
+  u32(program.blockChecks.length);
+  for (const check of program.blockChecks) u32(check);
 
   const mapKeys = Object.keys(program.map)
     .map(Number)
@@ -391,6 +393,10 @@ for j=1,_len do _t[j]=_rb(1) end
 C[i]=_t
 end
 for i=1,_nc do D[i]=_rb(4) end
+QB=_rb(1)
+local _nq=_rb(4)
+Q={}
+for i=1,_nq do Q[i]=_rb(4) end
 local _nm=_rb(1)
 M={}
 for i=1,_nm do
@@ -500,6 +506,7 @@ export function buildPrologueLua(config, errorPrefix) {
   const parts = [];
   parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_executorcheck
 local _vxc_corrupt
 local _vxc_at_ref=nil
 local function _vxc_at_bind()
@@ -589,6 +596,66 @@ if math.random~=_s.mrandom then _fail(19) end
 if print~=_s.print or warn~=_s.warn then _fail(20) end
 end`);
     parts.push(`_vxc_guard=_guard`);
+  }
+
+  if (config.executorCheck) {
+    // Environment / hook-dump / sandbox detection. Uses its own closure-local
+    // snapshot of core primitives (rawget/rawset/getmetatable/...) so it does
+    // not rely on _guard's snapshot even if antiHook is disabled.
+    parts.push(`local _es={
+rawget=rawget,rawset=rawset,rawequal=rawequal,type=type,pcall=pcall,error=error,
+getmetatable=getmetatable,schar=string.char,sbyte=string.byte,tconcat=table.concat,
+mfloor=math.floor,mabs=math.abs
+}
+local function _executorcheck()
+if _es.type(_es.rawget)~="function" or _es.type(_es.rawset)~="function" then _fail(100) end
+if _es.type(math)~="table" or _es.type(string)~="table" or _es.type(table)~="table" then _fail(101) end
+if _es.mfloor(1.9)~=1 or _es.mabs(-1)~=1 then _fail(102) end
+if _es.sbyte("Z")~=90 or _es.schar(90)~="Z" then _fail(103) end
+local _ct={}
+_es.rawset(_ct,"integrity",0xdead)
+if _es.rawget(_ct,"integrity")~=0xdead then _fail(104) end
+if _es.getmetatable(table)~=nil or _es.getmetatable(string)~=nil then _fail(105) end
+if _es.tconcat({"L","M"})~="LM" then _fail(106) end
+if type(getfenv)=="function" then
+local _okEnv,_env=_es.pcall(getfenv,0)
+if _okEnv and type(_env)=="table" and _es.getmetatable(_env)~=nil then
+local _mt=_es.getmetatable(_env)
+if type(_mt)=="table" and _mt.__index~=nil then _fail(107) end
+end
+end
+-- If error() itself has been hooked to swallow errors, _fail (which calls
+-- error internally) cannot be trusted to stop execution either -- hang
+-- rather than silently continue under a neutered error().
+local _errCaught=_es.pcall(_es.error,"\\0",0)
+if _errCaught then while true do end end
+local _canary=77
+if _canary~=_canary or _canary*0~=0 or _canary<0 then _fail(108) end
+if typeof and typeof(game)=="Instance" and game.GetService then
+if type(game)=="table" then _fail(109) end
+local _okMt,_mt2=_es.pcall(_es.getmetatable,game)
+if _okMt and type(_mt2)=="table" then _fail(110) end
+local _okJob,_jobId=_es.pcall(function() return game.JobId end)
+if _okJob and _jobId=="00000000-0000-0000-0000-000000000000" then _fail(111) end
+local _okPl,_plId=_es.pcall(function() return game.PlaceId end)
+if _okPl and (_plId==8916037983 or (game.GameId and game.GameId==8916037983)) then _fail(112) end
+local _okPlyrs,_plyrs=_es.pcall(function() return game:GetService("Players") end)
+if _okPlyrs and _plyrs then
+local _okLp,_lp=_es.pcall(function() return _plyrs.LocalPlayer end)
+if _okLp and _lp then
+local _okUid,_uid=_es.pcall(function() return _lp.UserId end)
+local _okName,_uName=_es.pcall(function() return _lp.Name end)
+if (_okUid and _uid==123456789) or (_okName and _uName=="vole7vin") then _fail(113) end
+end
+end
+local _okWs,_ws=_es.pcall(function() return game:GetService("Workspace") end)
+if _okWs and _ws then
+local _okRoot,_isRoot=_es.pcall(function() return _ws:IsA("WorldRoot") end)
+if _okRoot and _isRoot==false then _fail(114) end
+end
+end
+end
+_vxc_executorcheck=_executorcheck`);
   }
 
   if (config.antiDebug) {
@@ -687,11 +754,6 @@ end)
 end
 _vxc_envlog=_envlog`);
 
-    // Obscura-inspired opaque predicates + env extra (must be defined before _envscan)
-    parts.push(buildOpaqueGuardsLua(typeof config.key === "number" ? config.key : 1));
-    parts.push(buildObscuraEnvExtraLua());
-    // Anti-tamper V2: env fingerprint + anti-dumper (from commercial env/dumper patterns)
-    parts.push(buildAntiTamperV2Lua(typeof config.key === "number" ? config.key : 1));
     // Combined env scan used by periodic recheck
     parts.push(`local function _envscan()
 _dbg()
@@ -699,9 +761,6 @@ _timing()
 _nancheck()
 _guidcheck()
 _envlog()
-if type(_vxc_obscura_env)=="function" then _vxc_obscura_env() end
-if type(_vxc_obscura_canary)=="function" then _vxc_obscura_canary() end
-if type(_vxc_anti_tamper_v2)=="function" then _vxc_anti_tamper_v2() end
 end
 _vxc_envscan=_envscan`);
   }
