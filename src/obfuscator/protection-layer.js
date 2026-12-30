@@ -594,6 +594,21 @@ if (table.unpack or unpack)~=_s.tunpack then _fail(17) end
 if math.floor~=_s.mfloor or math.abs~=_s.mabs or math.min~=_s.mmin or math.max~=_s.mmax then _fail(18) end
 if math.random~=_s.mrandom then _fail(19) end
 if print~=_s.print or warn~=_s.warn then _fail(20) end
+-- Portable runtime-semantic canaries adapted from the reference AntiHook
+-- collection. These validate ordinary Lua table semantics without relying on
+-- executor-only APIs, debug.info, buffer, task, or Roblox-version-specific APIs.
+local _probe={alpha=17,beta=29}
+if _s.rawget(_probe,"alpha")~=17 or _s.rawget(_probe,"missing")~=nil then _fail(21) end
+local _seen,_sum=0,0
+for _k,_v in _s.next,_probe do
+_seen=_seen+1
+_sum=_sum+_v
+end
+if _seen~=2 or _sum~=46 then _fail(22) end
+local _proxy=setmetatable({real=11},{__index={real=22,ghost=33}})
+if _s.rawget(_proxy,"real")~=11 or _s.rawget(_proxy,"ghost")~=nil or _proxy.ghost~=33 then _fail(23) end
+if not _s.rawequal(_probe,_probe) or _s.rawequal(_probe,{alpha=17,beta=29}) then _fail(24) end
+if _s.select("#",nil,nil)~=2 then _fail(25) end
 end`);
     parts.push(`_vxc_guard=_guard`);
   }
