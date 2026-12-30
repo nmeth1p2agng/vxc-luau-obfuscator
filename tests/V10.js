@@ -253,3 +253,17 @@ test("VXC Multi-Layer Integrity V3 binds opcode-map identity and independent man
   assert.ok(result.guardLayers.includes("opcode-map-reference-integrity-v3"));
   assert.ok(result.guardLayers.includes("cross-layer-opcode-map-manifest-v3"));
 });
+
+test("V10 routes selected integrity lanes through build-specific VM guard opcodes", () => {
+  const result = exporter.exportLuau("local value=7\nreturn value", {
+    protection: { preset: "standard" }
+  });
+  const source = result.source;
+  assert.match(source, /_vxc_vm_ops/);
+  assert.match(source, /_vxc_vm_program/);
+  assert.match(source, /_vxc_vm_dispatch\(_vxc_vm_program\[1\]\)/);
+  assert.match(source, /_vxc_vm_dispatch\(_vxc_vm_program\[2\]\)/);
+  assert.match(source, /_vxc_vm_dispatch\(_vxc_vm_program\[3\]\)/);
+  assert.match(source, /vm:opcode-map-seal/);
+  assert.equal(source.includes("@@VMGUARD@@"), false);
+});
