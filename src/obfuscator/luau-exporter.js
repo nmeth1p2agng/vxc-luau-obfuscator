@@ -3078,7 +3078,7 @@ export function protectWords(source, options = {}) {
       shieldLayers.push("vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity");
     }
     if (shieldConfig.antiHook) {
-      shieldLayers.push("runtime-builtin-attestation");
+      shieldLayers.push("runtime-builtin-attestation", "runtime-semantic-canary");
     }
     if (shieldConfig.antiDebug) {
       shieldLayers.push(
