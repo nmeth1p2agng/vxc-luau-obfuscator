@@ -2939,7 +2939,7 @@ end
     : `${body}\nreturn (function(...)\nlocal _run=vx_run\nvx_run=nil\nreturn _run(...)\nend)(...)\n`;
 
   if (protectedMode) {
-    const rename = (config.randomizeNames || config.antiDecompile)
+    const rename = (config.randomizeNames || config.antiDecompile || config.concealProtection)
       ? buildRenameMap(output, program.salt)
       : null;
     output = transformLua(output, { rename, stripComments: true });
@@ -3103,6 +3103,9 @@ export function protectWords(source, options = {}) {
     if (shieldConfig.randomizeNames) {
       shieldLayers.push("runtime-identifier-randomization");
     }
+    if (shieldConfig.concealProtection) {
+      shieldLayers.push("protection-module-identifier-concealment");
+    }
     if (shieldConfig.requireGame) {
       shieldLayers.push("game-required");
     }
@@ -3170,6 +3173,7 @@ export function protectWords(source, options = {}) {
       placeLock: Boolean(shieldConfig.enabled && shieldConfig.lockPlace.length > 0),
       userLock: Boolean(shieldConfig.enabled && shieldConfig.lockUser.length > 0),
       randomizedRuntimeNames: Boolean(shieldConfig.enabled && shieldConfig.randomizeNames),
+      protectionConcealment: Boolean(shieldConfig.enabled && shieldConfig.concealProtection),
       watermark: Boolean(shieldConfig.enabled && shieldConfig.watermark)
     },
     v2: { enabled: Boolean(offlineV2), version: offlineV2 ? "2.0.0" : null, mode: offlineV2 ? "offline" : null, layers: offlineV2 ? getOfflineV2Layers() : [] },
