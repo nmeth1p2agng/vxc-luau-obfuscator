@@ -1424,6 +1424,8 @@ end`
     recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
     recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
     recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
+    // Obscura-inspired canary (opaque predicates)
+    recheckParts.push("if vcount%((SK%41)+47)==0 and _vxc_obscura_canary then _vxc_obscura_canary() end");
   }
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
@@ -2889,7 +2891,10 @@ export function protectWords(source, options = {}) {
         "timing-check",
         "nan-check",
         "guid-randomness-check",
-        "anti-env-log"
+        "anti-env-log",
+        "obscura-opaque-predicates",
+        "obscura-dead-code-island",
+        "obscura-env-canary"
       );
     }
     shieldLayers.push(
