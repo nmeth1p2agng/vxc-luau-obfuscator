@@ -16,11 +16,6 @@ import {
   getOfflineV2Layers,
   normalizeOfflineV2
 } from "../security/stage2/offline-runtime-v2.js";
-import {
-  buildProtectionInstructionLua,
-  describeArmedProtections,
-  PROT_VERSION
-} from "../vm/protection-instructions.js";
 
 /**
  * VXC-WORD-INSN-9
@@ -1435,9 +1430,6 @@ local _vxc_corrupt`;
   const trapProtectionLua = protectedMode && config.trapProtection
     ? buildTrapProtectionLua(program.salt)
     : "";
-  // Base prologue (mark/fail/guards + optional traps). Protection Instruction
-  // VM prologue is appended later, after helpers such as _vxc_modules_check
-  // are defined in the body (see PROLOGUE fill below).
   const completePrologueLua = trapProtectionLua
     ? `${prologueLua}\n${trapProtectionLua}`
     : prologueLua;
@@ -1502,21 +1494,56 @@ return _opcodes() and _payload() and _runtime()
 end`
     : "";
 
-  // ---- Protection Instruction VM ----
-  // Every shield check is virtualized as a PROT_* opcode and dispatched
-  // through _vxc_prot_dispatch. Call sites only see opaque numbers.
-  const protInsn = protectedMode
-    ? buildProtectionInstructionLua(config)
-    : {
-        prologue: "",
-        entryCalls: "",
-        recheckCalls: "",
-        armedOpcodes: []
-      };
+  const guardCalls = [];
+  if (protectedMode) {
+    guardCalls.push("_vxc_modules_check()");
+    if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
+    if (config.executorCheck) guardCalls.push("if _vxc_executorcheck then _vxc_executorcheck() end");
+    if (config.antiDebug) {
+      // Full env suite at run entry: debug + timing + NaN + GUID + env-log
+      guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
+    }
+    if (
+      config.requireGame ||
+      config.lockPlace.length > 0 ||
+      config.lockUser.length > 0
+    ) {
+      guardCalls.push("if _vxc_lock then _vxc_lock(E and E.game) end");
+    }
+    if (config.autoKick) {
+      guardCalls.push("if _vxc_maybeFail then _vxc_maybeFail() end");
+    }
+  }
+  if (protectedMode && config.trapProtection) {
+    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
+  }
+  const runGuardLua = guardCalls.join("\n");
 
-  const runGuardLua = protInsn.entryCalls;
-  const recheckLua = protInsn.recheckCalls;
-  const protInsnPrologue = protInsn.prologue;
+  const recheckParts = [];
+  if (protectedMode) {
+    recheckParts.push("if vcount%((SK%29)+37)==0 then _vxc_modules_check() end");
+  }
+  if (protectedMode && config.antiHook) {
+    recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
+  }
+  if (protectedMode && config.executorCheck) {
+    recheckParts.push("if vcount%((SK%7)+17)==0 and _vxc_executorcheck then _vxc_executorcheck() end");
+  }
+  if (protectedMode && config.antiDebug) {
+    // Stagger heavy checks so they don't all run on the same tick.
+    recheckParts.push("if vcount%((SK%17)+19)==0 and _vxc_dbg then _vxc_dbg() end");
+    recheckParts.push("if vcount%((SK%23)+29)==0 and _vxc_timing then _vxc_timing() end");
+    recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
+    recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
+    recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
+  }
+  if (protectedMode && config.autoKick) {
+    recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
+  }
+  if (protectedMode && config.trapProtection) {
+    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
+  }
+  const recheckLua = recheckParts.join("\n");
 
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
 
@@ -2877,8 +2904,6 @@ if type(sig)=="table" and sig[1]==SRT then return U(sig[2]) end
 end
 `;
 
-  // Protection Instruction VM sits after MODULECHECK helpers are defined.
-  // Entry/recheck call sites only push opaque PROT_* opcodes.
   const body = fill(template, {
     PAYLOAD: payloadLua,
     PROLOGUE: completePrologueLua,
@@ -2892,9 +2917,7 @@ end
     AUTHGATE: authGateLua,
     RUNGUARD: runGuardLua,
     MEMREFS: memoryRefsLua,
-    MODULECHECK: modularRuntimeLua
-      ? `${modularRuntimeLua}\n${protInsnPrologue}`
-      : protInsnPrologue,
+    MODULECHECK: modularRuntimeLua,
     V2BLOCK: v2RuntimeLua,
     V2C_CHECK: v2CombinedCheckLua,
     V2C_PERIODIC: v2CombinedPeriodicLua,
@@ -3038,17 +3061,7 @@ export function protectWords(source, options = {}) {
   );
 
   const shieldLayers = [];
-  const protMeta = shieldConfig.enabled
-    ? describeArmedProtections(shieldConfig)
-    : { version: PROT_VERSION, count: 0, opcodes: [], instructionSystem: "VXC-PROT-INSN-1" };
-
   if (shieldConfig.enabled) {
-    // Protection Instruction VM is always armed when shield is on.
-    shieldLayers.push(
-      "protection-instruction-vm",
-      `prot-insn-v${PROT_VERSION}`,
-      ...protMeta.opcodes.map((o) => `prot-op-${o.name.toLowerCase()}`)
-    );
     if (shieldConfig.encryptTables) {
       shieldLayers.push("encrypted-payload-blob", "per-build-build-key");
     }
@@ -3113,7 +3126,7 @@ export function protectWords(source, options = {}) {
     extension: ".luau",
     protection:
       "VXC-V10-DUAL-LAYER-ONLINE+WORD-INSN-CHAIN" +
-      (shieldConfig.enabled ? "+SHIELD+PROT-INSN" : "") +
+      (shieldConfig.enabled ? "+SHIELD" : "") +
       (offlineV2 ? "+VXC-PROTECTION-V2-OFFLINE" : ""),
     authorization: onlineAuth ? { mode: "online-required", endpoint: onlineAuth.url } : { mode: "offline" },
     guardLayers: [
@@ -3125,9 +3138,6 @@ export function protectWords(source, options = {}) {
       "dense-array-validation",
       "pre-parse-validation",
       "instruction-chain-digest",
-      ...(shieldConfig.enabled
-        ? ["protection-instruction-vm", "prot-opcode-dispatch"]
-        : []),
       ...(onlineAuth ? ["server-signed-short-lived-ticket", "runtime-online-authorization"] : []),
       ...(offlineV2 ? getOfflineV2Layers() : []),
       ...shieldLayers
@@ -3148,7 +3158,6 @@ export function protectWords(source, options = {}) {
       opcodeMapIntegrity: true,
       manifestValidation: true,
       instructionChainDigest: true,
-      protectionInstructionVm: Boolean(shieldConfig.enabled),
       loadstring: false,
       onlineAuthorization: Boolean(onlineAuth),
       serverSignedTicket: Boolean(onlineAuth),
@@ -3173,7 +3182,6 @@ export function protectWords(source, options = {}) {
       version: SHIELD_VERSION,
       preset: shieldConfig.enabled ? shieldConfig.preset : null,
       layers: shieldLayers,
-      protectionInstructions: protMeta,
       watermarkTag:
         shieldConfig.enabled && shieldConfig.watermark
           ? computeWatermarkTag(shieldConfig.watermark)
