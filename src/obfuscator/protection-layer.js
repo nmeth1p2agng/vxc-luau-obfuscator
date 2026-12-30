@@ -4,6 +4,7 @@ import {
   buildObscuraEnvExtraLua,
   OBSCURA_GUARD_VERSION
 } from "./obscura-guards.js";
+import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.js";
 
 /**
  * VXC SHIELD — Luau runtime protection layer.
@@ -22,7 +23,7 @@ import {
  *   8. poisoned state + delayed auto-kick on tamper (anti delta-debug)
  */
 
-export const SHIELD_VERSION = "1.6.0";
+export const SHIELD_VERSION = "1.7.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -689,6 +690,8 @@ _vxc_envlog=_envlog`);
     // Obscura-inspired opaque predicates + env extra (must be defined before _envscan)
     parts.push(buildOpaqueGuardsLua(typeof config.key === "number" ? config.key : 1));
     parts.push(buildObscuraEnvExtraLua());
+    // Anti-tamper V2: env fingerprint + anti-dumper (from commercial env/dumper patterns)
+    parts.push(buildAntiTamperV2Lua(typeof config.key === "number" ? config.key : 1));
     // Combined env scan used by periodic recheck
     parts.push(`local function _envscan()
 _dbg()
@@ -698,6 +701,7 @@ _guidcheck()
 _envlog()
 if type(_vxc_obscura_env)=="function" then _vxc_obscura_env() end
 if type(_vxc_obscura_canary)=="function" then _vxc_obscura_canary() end
+if type(_vxc_anti_tamper_v2)=="function" then _vxc_anti_tamper_v2() end
 end
 _vxc_envscan=_envscan`);
   }
