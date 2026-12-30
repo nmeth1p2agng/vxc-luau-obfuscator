@@ -1545,6 +1545,43 @@ end`
   }
   const recheckLua = recheckParts.join("\n");
 
+  // Encode selected integrity lanes as a compact, indirect opcode program.
+  // The numeric opcodes are build-specific; the dispatcher is deliberately
+  // limited to checks that need only the VM's private state and tables.
+  const vmGuardCodes = {
+    map: 101 + (program.salt % 701),
+    chain: 907 + (program.salt % 701),
+    state: 1609 + (program.salt % 701)
+  };
+  const vmGuardLua = protectedMode
+    ? `local _vxc_vm_ops={
+[${vmGuardCodes.map}]=function()
+local n,seen,sum=0,{},0
+for k,v in pairs(M) do
+if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 or v<1 or v>63 or seen[v] then B("vm:opcode-map") end
+seen[v]=true n=n+1 sum=(sum+k*31+v*17)%4294967296
+end
+if n~=63 or sum~=MH then B("vm:opcode-map-seal") end
+return true
+end,
+[${vmGuardCodes.chain}]=function()
+if K~=CH then B("vm:chain") end
+return true
+end,
+[${vmGuardCodes.state}]=function()
+return _state_check()
+end}
+local _vxc_vm_program={${vmGuardCodes.chain},${vmGuardCodes.state},${vmGuardCodes.map}}
+local function _vxc_vm_dispatch(op)
+local lane=_vxc_vm_ops[op]
+if type(lane)~="function" then B("vm:unknown-opcode") end
+return lane()
+end`
+    : `local _vxc_vm_program={0,0,0}
+local function _vxc_vm_dispatch(op)
+return _state_check()
+end`;
+
   const makeHeartbeatLua = protectedMode ? "heartbeat()" : "";
 
   const authBlock = onlineAuth
@@ -1896,6 +1933,7 @@ end
 return true
 end
 @@MODULECHECK@@
+@@VMGUARD@@
 @@V2C_CHECK@@
 local function heartbeat()
 if not _armed then return end
@@ -1904,8 +1942,8 @@ local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
-if K~=CH then B("hb:chain") end
-_state_check()
+_vxc_vm_dispatch(_vxc_vm_program[1])
+_vxc_vm_dispatch(_vxc_vm_program[2])
 end
 local vcount=0
 local RECHECK_EVERY=(Z%29)+23
@@ -1913,6 +1951,7 @@ local function periodic_recheck()
 heartbeat()
 vcount=vcount+1
 if vcount%RECHECK_EVERY==0 then
+_vxc_vm_dispatch(_vxc_vm_program[3])
 @@V2C_PERIODIC@@
 -- Re-roll interval so guard cadence is not a stable signature.
 RECHECK_EVERY=((RECHECK_EVERY*33+SK+vcount*7)%29)+17
@@ -1935,7 +1974,7 @@ _corrupt()
 if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
 end
-_state_check()
+_vxc_vm_dispatch(_vxc_vm_program[2])
 _tok_n=_tok_n+1
 -- Dump scripts typically linear-scan every word without parser interleaving.
 -- Legitimate parse also scans linearly, so we only trip on extreme multiples
@@ -2918,6 +2957,7 @@ end
     RUNGUARD: runGuardLua,
     MEMREFS: memoryRefsLua,
     MODULECHECK: modularRuntimeLua,
+    VMGUARD: vmGuardLua,
     V2BLOCK: v2RuntimeLua,
     V2C_CHECK: v2CombinedCheckLua,
     V2C_PERIODIC: v2CombinedPeriodicLua,
