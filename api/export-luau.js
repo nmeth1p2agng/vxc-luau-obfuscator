@@ -10,6 +10,7 @@ const PROTECTION_KEYS = [
   "antiHook",
   "antiDebug",
   "randomizeNames",
+  "concealProtection",
   "requireGame",
   "autoKick",
   "poisonOnTamper",
