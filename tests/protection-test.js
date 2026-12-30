@@ -412,3 +412,18 @@ test("export API enables offline V2 from a top-level flag", () => {
   assert.ok(result.payload.protection.includes("+VXC-PROTECTION-V2-OFFLINE"));
   assert.equal(result.payload.authorization.mode, "offline");
 });
+
+test("protection concealment is enabled by default and can be disabled", () => {
+  const config = normalizeProtection({ preset: "standard" });
+  assert.equal(config.concealProtection, true);
+
+  const enabled = exportLuau(SAMPLE, { protection: { preset: "standard" } });
+  assert.equal(enabled.transforms.protectionConcealment, true);
+  assert.ok(enabled.guardLayers.includes("protection-module-identifier-concealment"));
+
+  const disabled = exportLuau(SAMPLE, {
+    protection: { preset: "standard", concealProtection: false, randomizeNames: false, antiDecompile: false }
+  });
+  assert.equal(disabled.transforms.protectionConcealment, false);
+  assert.equal(disabled.guardLayers.includes("protection-module-identifier-concealment"), false);
+});
