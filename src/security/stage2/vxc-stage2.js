@@ -1,5 +1,3 @@
-'use strict';
-
 /**
  * VXC STAGE 2 — SINGLE-FILE PACKAGE SECURITY MODULE
  * ------------------------------------------------
@@ -28,7 +26,7 @@
  *   Keep the VXC 6 path unchanged until the separate V7 path is tested.
  */
 
-const crypto = require('node:crypto');
+import * as crypto from "node:crypto";
 
 const FORMAT = 'VXC-STAGE2-SECURE-PACKAGE';
 const VERSION = 1;
@@ -236,7 +234,7 @@ function selfTest() {
   return Object.freeze({ success: true, tests: { roundTrip: 'PASS', tamperDetection: 'PASS', wrongSecret: 'PASS' } });
 }
 
-module.exports = Object.freeze({
+export {
   FORMAT,
   VERSION,
   VXCStage2Error,
@@ -244,4 +242,4 @@ module.exports = Object.freeze({
   unprotectPackage,
   inspectPackage,
   selfTest
-});
+};
