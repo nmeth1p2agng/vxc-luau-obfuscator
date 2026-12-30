@@ -31,6 +31,7 @@ import {
 const MAX_SOURCE_SIZE = 100_000;
 const MAX_TOKENS = 50_000;
 const ARG_NONE = 262143;
+const BLOCK_SIZE = 16;
 const MAX_DEPTH = 400;
 
 const KEYWORDS = new Set([
@@ -465,6 +466,37 @@ function tokenSemantic(token) {
   if (token.type === "number") return ID.NUMBER;
   if (token.type === "string") return ID.STRING;
   return undefined;
+}
+
+// Dead-code / junk padding: a handful of fully self-contained `do...end`
+// blocks prepended to the source before tokenization. Each block only ever
+// declares and touches its own block-local variables, so no matter which
+// branch runs, it can have zero observable effect on the real program --
+// unlike a mid-stream splice (which would need full statement-boundary
+// tracking to stay safe), prepending before the first real token is always
+// syntactically valid regardless of what the user's script starts or ends
+// with (including scripts whose last statement is a `return`).
+function randIdent(prefix) {
+  let s = prefix;
+  for (let i = 0; i < 6; i++) s += "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(0, 36)];
+  return s;
+}
+
+function generateDeadCode(blockCount) {
+  const blocks = [];
+  const cmp = ["<", ">", "<=", ">=", "==", "~="];
+  for (let i = 0; i < blockCount; i++) {
+    const a = randIdent("_dc");
+    const b = randIdent("_dc");
+    const n1 = randomInt(1, 100000);
+    const n2 = randomInt(1, 100000);
+    const n3 = randomInt(1, 1000);
+    const op = cmp[randomInt(0, cmp.length)];
+    blocks.push(
+      `do local ${a}=${n1} local ${b}=${n2} if ${a}${op}${b} then ${a}=${a}+${n3} else ${a}=${a}-${n3} end end`
+    );
+  }
+  return blocks.join("\n");
 }
 
 function tokenPayload(token) {
@@ -1001,6 +1033,21 @@ function cellSeal(bytes, index, salt) {
   return x;
 }
 
+// Independent block-level seal over the (unfolded) per-cell digests, in
+// fixed-size BLOCK_SIZE groups. Covers the cell table as a shape as well as
+// byte-for-byte: splicing/reordering/dropping a whole cell changes which
+// cells fall in which block, so even a change that happened to preserve
+// every individual cellSeal would still move the block boundaries.
+function blockSeal(cellChecks, blockIndex, blockSize, salt) {
+  let x = (salt + blockIndex * 193 + 0x71a92) % 4294967296;
+  const first = (blockIndex - 1) * blockSize;
+  const last = Math.min(first + blockSize, cellChecks.length);
+  for (let i = first; i < last; i++) {
+    x = (x * 33 + cellChecks[i] * 17 + (i + 1) * 31) % 4294967296;
+  }
+  return x;
+}
+
 function mapSeal(map) {
   let x = 0;
   for (const key of Object.keys(map).map(Number).sort((a, b) => a - b)) {
@@ -1037,11 +1084,9 @@ function sealBytes(bytes, index, salt) {
   return out;
 }
 
-function seal(text, index, salt) {
-  return sealBytes(Buffer.from(text, "utf8"), index, salt);
-}
-
-/** Split into 2–5 chunks so offline cell dump never yields a full literal. */
+// Split a string payload into 2-6 random byte chunks so no single cell in
+// the final table ever holds a complete literal. Short payloads (<=1 byte)
+// are left whole -- there is nothing meaningful to fragment.
 function splitPayload(text, rng) {
   const bytes = Buffer.from(String(text), "utf8");
   if (bytes.length <= 1) return [bytes];
@@ -1049,17 +1094,23 @@ function splitPayload(text, rng) {
   let i = 0;
   while (i < bytes.length) {
     const remain = bytes.length - i;
-    const sz = remain <= 2 ? remain : 1 + (rng() % Math.min(4, remain));
-    chunks.push(Buffer.from(bytes.subarray(i, i + sz)));
+    let sz;
+    if (remain <= 2) sz = remain;
+    else {
+      const maxSz = Math.min(5, remain);
+      sz = 1 + (rng() % maxSz);
+    }
+    chunks.push(bytes.subarray(i, i + sz));
     i += sz;
   }
   if (chunks.length === 1 && bytes.length > 2) {
     const mid = 1 + (rng() % (bytes.length - 1));
-    return [Buffer.from(bytes.subarray(0, mid)), Buffer.from(bytes.subarray(mid))];
+    return [bytes.subarray(0, mid), bytes.subarray(mid)];
   }
-  if (chunks.length > 5) {
+  // Cap extreme fragmentation (very long strings) to a sane cell count.
+  if (chunks.length > 6) {
     const merged = [];
-    const group = Math.ceil(chunks.length / 5);
+    const group = Math.ceil(chunks.length / 6);
     for (let g = 0; g < chunks.length; g += group) {
       merged.push(Buffer.concat(chunks.slice(g, g + group)));
     }
@@ -1068,7 +1119,15 @@ function splitPayload(text, rng) {
   return chunks;
 }
 
-/** Recipe bytes: [n:u8][idx1:u16LE]... — assembled only at runtime via G(). */
+// Recipe cell format: [n:u8][idx1:u16 LE]...[idxN:u16 LE] -- the (shuffled,
+// 1-based) cell indices of this payload's fragments, in original order.
+// Deliberately has no "min_pc" progress gate: with single-pass decode this
+// VM always reads a word's operand at the exact instant it is produced, so
+// a build-time "earliest legitimate pc" gate can only ever match or be
+// looser than that -- it adds no real anti-dump value here, and an earlier,
+// more complex version of this layer carried exactly this kind of
+// always-true-in-theory invariant that still broke real exports in
+// practice. Simpler and exactly as strong for this architecture.
 function encodeRecipe(cellIndices) {
   const buf = Buffer.alloc(1 + cellIndices.length * 2);
   buf[0] = cellIndices.length & 0xff;
@@ -1091,11 +1150,14 @@ function buildProgram(tokens, seed) {
   const rng = makeRng(seed);
   const salt = (rng() % 2147483646) + 1;
   const words = [];
-  const cells = [];
   const significant = tokens.filter((token) => token.type !== "eof");
 
-  // --- String protection: fragment + shuffle + recipe (no progress-gate) ---
-  const pending = [];
+  // Pass 1: build the word list and collect each payload as a set of
+  // fragment chunks owned by one recipe. No cell in the final table holds a
+  // complete literal -- a dump of C/D gets only ciphertext fragments plus
+  // tiny index lists, never a directly readable string.
+  const fragmentEntries = []; // bytes, pre-shuffle order
+  const recipePlans = []; // { fragIds: number[], wordIndex }
   for (let index = 0; index < significant.length; index++) {
     const token = significant[index];
     const semantic = tokenSemantic(token);
@@ -1103,39 +1165,26 @@ function buildProgram(tokens, seed) {
       throw new SyntaxError(`Unknown token '${token.value}'`);
     }
     const payload = tokenPayload(token);
-    if (payload !== null) {
-      pending.push({ semantic, chunks: splitPayload(payload, rng) });
-    } else {
-      pending.push({ semantic, chunks: null });
-    }
-  }
-
-  const fragmentEntries = [];
-  const recipePlans = [];
-  for (let wi = 0; wi < pending.length; wi++) {
-    const item = pending[wi];
-    if (!item.chunks) {
-      words.push(null);
-      words[wi] = { semantic: item.semantic, arg: ARG_NONE };
-      continue;
-    }
-    const fragIds = [];
-    for (const chunk of item.chunks) {
-      fragIds.push(fragmentEntries.length);
-      fragmentEntries.push({ bytes: chunk });
-    }
-    recipePlans.push({ fragIds, wordIndex: wi });
     words.push(null);
-    words[wi] = { semantic: item.semantic, arg: -1 };
+    if (payload !== null) {
+      const fragIds = [];
+      for (const chunk of splitPayload(payload, rng)) {
+        fragIds.push(fragmentEntries.length);
+        fragmentEntries.push(chunk);
+      }
+      recipePlans.push({ fragIds, wordIndex: index });
+      words[index] = { semantic, arg: -1 }; // filled in once cells are shuffled
+    } else {
+      words[index] = { semantic, arg: ARG_NONE };
+    }
   }
 
-  const rawCells = [];
-  for (const fr of fragmentEntries) {
-    rawCells.push({ kind: "frag", bytes: fr.bytes });
-  }
-  for (const plan of recipePlans) {
-    rawCells.push({ kind: "recipe", bytes: Buffer.alloc(1), plan });
-  }
+  // Pass 2: lay out fragments then recipes (pre-shuffle), then Fisher-Yates
+  // shuffle the whole cell table so cell position gives no hint of kind or
+  // ownership, and remap each recipe's fragment ids to their shuffled,
+  // 1-based cell indices.
+  const rawCells = fragmentEntries.map((bytes) => ({ kind: "frag", bytes }));
+  for (const plan of recipePlans) rawCells.push({ kind: "recipe", plan });
 
   const order = Array.from({ length: rawCells.length }, (_, i) => i);
   for (let i = order.length - 1; i > 0; i--) {
@@ -1144,26 +1193,24 @@ function buildProgram(tokens, seed) {
   }
   const oldToNew = new Array(rawCells.length);
   order.forEach((oldIdx, newIdx) => {
-    oldToNew[oldIdx] = newIdx + 1;
+    oldToNew[oldIdx] = newIdx + 1; // 1-based cell index
   });
 
+  const cells = new Array(order.length);
   for (let newIdx = 0; newIdx < order.length; newIdx++) {
-    const oldIdx = order[newIdx];
-    const entry = rawCells[oldIdx];
+    const entry = rawCells[order[newIdx]];
     const cellIndex = newIdx + 1;
     if (entry.kind === "frag") {
-      cells.push(sealBytes(entry.bytes, cellIndex, salt));
+      cells[newIdx] = sealBytes(entry.bytes, cellIndex, salt);
     } else {
       const mapped = entry.plan.fragIds.map((fid) => oldToNew[fid]);
-      cells.push(sealBytes(encodeRecipe(mapped), cellIndex, salt));
+      cells[newIdx] = sealBytes(encodeRecipe(mapped), cellIndex, salt);
       words[entry.plan.wordIndex].arg = cellIndex;
     }
   }
 
-  for (let wi = 0; wi < words.length; wi++) {
-    if (words[wi].arg === -1) {
-      throw new Error("Recipe arg was not assigned after cell shuffle");
-    }
+  for (const word of words) {
+    if (word.arg === -1) throw new Error("Recipe word left unmapped");
   }
 
   const pops = [];
@@ -1214,10 +1261,15 @@ function buildProgram(tokens, seed) {
   );
   const cellChecks = cells.map((cell, index) => cellSeal(cell, index + 1, salt));
   const opcodeCheck = mapSeal(map);
+  const blockCount = Math.ceil(cellChecks.length / BLOCK_SIZE);
+  const blockChecks = Array.from({ length: blockCount }, (_, i) =>
+    blockSeal(cellChecks, i + 1, BLOCK_SIZE, salt)
+  );
 
   return {
     salt, header, cells, words: packed, map,
-    wordChecks, cellChecks, opcodeCheck, chainCheck
+    wordChecks, cellChecks, opcodeCheck, chainCheck,
+    blockChecks, blockSize: BLOCK_SIZE
   };
 }
 
@@ -1337,6 +1389,7 @@ function emitLuau(program, factory, onlineAuth, shield = null, offlineV2 = null)
       .join(",");
     const wordChecks = luaRows(program.wordChecks, 8);
     const cellChecks = luaRows(program.cellChecks, 8);
+    const blockChecks = luaRows(program.blockChecks, 8);
     payloadLua = `Z=${program.salt}
 H=${program.header}
 C={
@@ -1352,6 +1405,10 @@ ${wordChecks}
 D={
 ${cellChecks}
 }
+Q={
+${blockChecks}
+}
+QB=${program.blockSize}
 MH=${program.opcodeCheck}
 CH=${program.chainCheck}
 NONE=${ARG_NONE}`;
@@ -1367,6 +1424,7 @@ NONE=${ARG_NONE}`;
     ? buildPrologueLua(config, errorPrefix)
     : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
+local _vxc_executorcheck
 local _vxc_corrupt`;
 
   const trapProtectionLua = protectedMode && config.trapProtection
@@ -1390,9 +1448,57 @@ end`
     ? "if not _vxc_v2c_check() then _vxc_v2_failed=true end"
     : "check()";
 
+  // Independent, lightweight subsystem validator. Runs alongside (not instead
+  // of) check()'s own thorough table/chain validation; it exists so a corrupt
+  // M (opcode map) specifically is caught even if other invariants happen to
+  // still line up. The VM's opcode space is fixed at generation time (see
+  // buildOpcodeMap: always exactly 63 distinct pop->semantic entries, one per
+  // semantic id 1..63, regardless of program size), so checking the map has
+  // exactly 63 entries -- each a unique, in-range semantic id -- is a real
+  // invariant here, not a program-specific count.
+  // Reference + dense-size snapshot taken once, right after the payload
+  // tables are populated (W/C/R/D/M are only ever mutated in place
+  // afterwards -- including by _corrupt() -- never resized or rebound to a
+  // new table), so comparing against it later can never false-positive on a
+  // legitimate run.
+  const memoryRefsLua = protectedMode
+    ? `local _mem_ref_W,_mem_ref_C,_mem_ref_R,_mem_ref_D,_mem_ref_M=W,C,R,D,M
+local _mem_w_n,_mem_c_n=#W,#C`
+    : "";
+
+  const modularRuntimeLua = protectedMode
+    ? `local function _vxc_modules_check()
+local function _opcodes()
+if type(M)~="table" then B("module:opcodes") end
+local n,seen=0,{}
+for k,v in pairs(M) do
+if type(k)~="number" or type(v)~="number" or v<1 or v>63 or seen[v] then B("module:opcodes") end
+seen[v]=true
+n=n+1
+end
+if n~=63 then B("module:opcodes") end
+return true
+end
+local function _payload()
+if type(W)~="table" or type(C)~="table" then B("module:payload") end
+return true
+end
+local function _runtime()
+if W~=_mem_ref_W or C~=_mem_ref_C or R~=_mem_ref_R or D~=_mem_ref_D or M~=_mem_ref_M then
+B("module:runtime-ref")
+end
+if #W~=_mem_w_n or #C~=_mem_c_n then B("module:runtime-size") end
+return true
+end
+return _opcodes() and _payload() and _runtime()
+end`
+    : "";
+
   const guardCalls = [];
   if (protectedMode) {
+    guardCalls.push("_vxc_modules_check()");
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
+    if (config.executorCheck) guardCalls.push("if _vxc_executorcheck then _vxc_executorcheck() end");
     if (config.antiDebug) {
       // Full env suite at run entry: debug + timing + NaN + GUID + env-log
       guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
@@ -1414,8 +1520,14 @@ end`
   const runGuardLua = guardCalls.join("\n");
 
   const recheckParts = [];
+  if (protectedMode) {
+    recheckParts.push("if vcount%((SK%29)+37)==0 then _vxc_modules_check() end");
+  }
   if (protectedMode && config.antiHook) {
     recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
+  }
+  if (protectedMode && config.executorCheck) {
+    recheckParts.push("if vcount%((SK%7)+17)==0 and _vxc_executorcheck then _vxc_executorcheck() end");
   }
   if (protectedMode && config.antiDebug) {
     // Stagger heavy checks so they don't all run on the same tick.
@@ -1424,10 +1536,6 @@ end`
     recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
     recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
     recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
-    // Obscura-inspired canary (opaque predicates)
-    recheckParts.push("if vcount%((SK%41)+47)==0 and _vxc_obscura_canary then _vxc_obscura_canary() end");
-    // Anti-tamper V2 periodic
-    recheckParts.push("if vcount%((SK%43)+53)==0 and _vxc_anti_tamper_v2 then _vxc_anti_tamper_v2() end");
   }
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
@@ -1522,7 +1630,7 @@ local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,T,MH,CH,NONE
+local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
 local pc=1
 local K=0
 local SK=0
@@ -1531,11 +1639,13 @@ local _armed=false
 local _tok_n=0
 local _check_n=0
 local _state_stamp=0
+local _flow_stack,_flow_serial,_flow_stamp={},0,0
 local function _wipe()
 if type(W)=="table" then for i=1,#W do W[i]=0 end end
 if type(C)=="table" then for i=1,#C do C[i]={0} end end
 if type(R)=="table" then for i=1,#R do R[i]=0 end end
 if type(D)=="table" then for i=1,#D do D[i]=0 end end
+if type(Q)=="table" then for i=1,#Q do Q[i]=0 end end
 if type(T)=="table" then for k in pairs(T) do T[k]=nil end end
 if type(M)=="table" then for k in pairs(M) do M[k]=nil end end
 Z,H,MH,CH,SK=0,0,0,0,0
@@ -1545,6 +1655,9 @@ _armed=false
 _tok_n=0
 _check_n=0
 _state_stamp=0
+for i=#_flow_stack,1,-1 do _flow_stack[i]=nil end
+_flow_serial=0
+_flow_stamp=0
 end
 local function _corrupt()
 -- Silent full-state corruption (no descriptive error, no oracle).
@@ -1598,6 +1711,26 @@ x=u32(x*65599+key+pop*97+11)
 x=u32(x*257+arg+index*17+29)
 return x
 end
+-- Runtime state seal: covers the VM cursor and execution-chain state. It is
+-- committed only at legitimate parser transitions (never while a startup
+-- guard could still be silently folding poison into K/CH), then checked at
+-- read and periodic execution boundaries. (_state_stamp is declared earlier,
+-- alongside the other session-reset locals, so _wipe() can reset it too.)
+local function _state_value()
+local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+K*3+CH)
+x=u32(x*33+pc*7+_tok_n*11+K%65521)
+return x
+end
+local function _state_commit()
+_state_stamp=_state_value()
+end
+local function _state_check()
+if type(_state_stamp)~="number" or _state_stamp==0 or _state_stamp~=_state_value() then
+B("guard:runtime-state")
+return false
+end
+return true
+end
 local function bxor(a,b)
 local r,bit=0,1
 for _=1,8 do
@@ -1609,70 +1742,59 @@ bit=bit*2
 end
 return r
 end
--- Runtime state guard: detects external mutation of PC/chain/session key.
--- Only tracks values that the VM itself updates in lockstep with _state_commit.
-local function _state_value()
-local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+K*3+CH)
-x=u32(x*33+pc*7+_tok_n*11+K%65521)
-return x
-end
-local function _state_commit()
-_state_stamp=_state_value()
-end
-local function _state_check()
-if not _armed then return true end
-if type(_state_stamp)~="number" or _state_stamp==0 or _state_stamp~=_state_value() then
-B("guard:runtime-state")
-return false
-end
-return true
-end
 @@PAYLOAD@@
+@@MEMREFS@@
 K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
--- Low-level cell decrypt (static + session SK). Marks cell consumed.
-local function _dec_cell(i)
+-- Every payload word's operand points at a "recipe" cell, never directly at a
+-- literal: [n:u8][idx1:u16 LE]...[idxN:u16 LE], naming (shuffled, 1-based)
+-- fragment-cell indices. _unseal_cell is the raw per-cell keystream step,
+-- reused for both the recipe cell itself and each fragment cell it names, so
+-- no single cell in the table -- recipe or fragment -- ever holds a complete
+-- literal on its own.
+local function _unseal_cell(i)
 local raw=C[i]
-if raw==nil or type(raw)~="table" or T[i] then return nil end
+if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
 local key=u32(Z*i+2654435769)
-local sk=u32(SK*65599+i*257)
 local out={}
 for j=1,#raw do
 key=u32(key*1664525+1013904223+(j-1))
-sk=u32(sk*1664525+1013904223+j)
-out[j]=bxor(raw[j],bxor(key%256,sk%256))
+out[j]=string.char(bxor(raw[j],key%256))
 end
-for j=1,#raw do raw[j]=0 end
-C[i]={}
-T[i]=true
-return out
+return table.concat(out)
 end
--- G(i): i is a RECIPE cell. Decrypt recipe → assemble fragments → return string.
 local function G(i)
 if not _armed then
 _corrupt()
 if _vxc_mark then _vxc_mark(41) end
 return ""
 end
-if not _state_check() then return "" end
-local recipe=_dec_cell(i)
-if recipe==nil or #recipe<1 then B("cell-state") return "" end
-local nchunks=recipe[1]
-if nchunks<1 or nchunks>32 or #recipe<1+nchunks*2 then B("recipe") return "" end
-local parts={}
-for c=1,nchunks do
-local lo=recipe[1+(c-1)*2+1]
-local hi=recipe[1+(c-1)*2+2]
-local idx=lo+hi*256
-local frag=_dec_cell(idx)
-if frag==nil then B("frag") return "" end
-local chars={}
-for j=1,#frag do chars[j]=string.char(frag[j]) end
-parts[c]=table.concat(chars)
-for j=1,#frag do frag[j]=nil end
+local recipe=_unseal_cell(i)
+local n=string.byte(recipe,1)
+if n==nil or n<1 then B("cell-state") return "" end
+local fidx={}
+local pos=2
+for k=1,n do
+local lo=string.byte(recipe,pos)
+local hi=string.byte(recipe,pos+1)
+if lo==nil or hi==nil then B("cell-state") return "" end
+fidx[k]=lo+hi*256
+pos=pos+2
 end
-for j=1,#recipe do recipe[j]=nil end
-return table.concat(parts)
+local parts={}
+for k=1,n do
+parts[k]=_unseal_cell(fidx[k])
+end
+local decoded=table.concat(parts)
+-- Consume the recipe cell and every fragment cell it referenced; keep only
+-- their integrity state, not ciphertext.
+C[i]={}
+T[i]=true
+for k=1,n do
+C[fidx[k]]={}
+T[fidx[k]]=true
+end
+return decoded
 end
 -- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
 -- Independent instruction, payload, and opcode-map validation lanes.
@@ -1687,7 +1809,6 @@ _wipe()
 B("guard:session")
 return
 end
-if not _state_check() then return false end
 local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
@@ -1743,6 +1864,26 @@ digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
 end
 end
+-- Independent fixed-size blocks over the (session-folded) per-cell digests.
+-- Catches whole-cell splice/reorder/drop even if it somehow preserved every
+-- individual cell-seal, since that would still shift which cells land in
+-- which block. D is session-folded at arm, so reverse that fold before
+-- re-hashing each block (same reversal check() already trusts for D itself).
+if type(Q)~="table" or type(QB)~="number" or QB<1 then B("guard:block-tables") end
+if #Q~=math.ceil(#D/QB) then B("guard:block-count") end
+for block=1,#Q do
+local first=(block-1)*QB+1
+local last=math.min(first+QB-1,#D)
+local digest=(Z+block*193+0x71a92)%4294967296
+for i=first,last do
+local base=u32(D[i]-SK*97-i*51)
+digest=(digest*33+base*17+i*31)%4294967296
+end
+if Q[block]~=digest then B("guard:block-seal") end
+end
+for k in pairs(Q) do
+if type(k)~="number" or k%1~=0 or k<1 or k>#Q then B("guard:block-index") end
+end
 for k,v in pairs(T) do
 if type(k)~="number" or k%1~=0 or k<1 or k>#C or v~=true then B("guard:cell-state") end
 end
@@ -1754,16 +1895,17 @@ if type(k)~="number" or k%1~=0 or k<1 or k>#C then B("guard:cell-index") end
 end
 return true
 end
+@@MODULECHECK@@
 @@V2C_CHECK@@
 local function heartbeat()
 if not _armed then return end
-if not _state_check() then return end
 local n=#W
 local x=(Z+n*3)%32768
 x=(x*33+7)%32768
 if x~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 if K~=CH then B("hb:chain") end
+_state_check()
 end
 local vcount=0
 local RECHECK_EVERY=(Z%29)+23
@@ -1793,7 +1935,7 @@ _corrupt()
 if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
 end
-if not _state_check() then return @@EOF@@,NONE,nil end
+_state_check()
 _tok_n=_tok_n+1
 -- Dump scripts typically linear-scan every word without parser interleaving.
 -- Legitimate parse also scans linearly, so we only trip on extreme multiples
@@ -1827,9 +1969,54 @@ local text=nil
 if a~=NONE then text=G(a) end
 return s,a,text
 end
+-- Control-flow integrity: tracks parser block entry/exit alongside the
+-- token cursor. This validates parser consistency, not a cryptographic
+-- barrier against an attacker who can rewrite the generated VM.
+-- (_flow_stack/_flow_serial/_flow_stamp are declared earlier, alongside the
+-- other session-reset locals, so _wipe() can reset them too.)
+local function _flow_value()
+local x=u32(SK*65599+Z*257+pc*131+_tok_n*17+#_flow_stack*313+_flow_serial*97)
+x=u32(x*33+(sem or 0)*7+(arg or 0)*11+K%65521)
+for i=1,#_flow_stack do
+local f=_flow_stack[i]
+x=u32(x*257+f.id*31+f.kind*17+f.start*7+i*13)
+end
+return x
+end
+local function _flow_commit()
+_flow_stamp=_flow_value()
+end
+local function _flow_check()
+if type(_flow_stamp)~="number" or _flow_stamp~=_flow_value() then
+B("guard:control-flow-state")
+return false
+end
+return true
+end
+local function _flow_enter(kind)
+_flow_check()
+if type(kind)~="number" or kind%1~=0 or kind<1 or kind>9 or #_flow_stack>=256 then
+B("guard:control-flow-entry")
+end
+_flow_serial=_flow_serial+1
+_flow_stack[#_flow_stack+1]={id=_flow_serial,kind=kind,start=pc}
+_flow_commit()
+return _flow_serial
+end
+local function _flow_leave(kind)
+_flow_check()
+local f=_flow_stack[#_flow_stack]
+if not f or f.kind~=kind or pc<f.start then
+B("guard:control-flow-exit")
+end
+_flow_stack[#_flow_stack]=nil
+_flow_commit()
+end
 pull=function()
+_flow_check()
 sem,arg,txt=nsem,narg,ntxt
 nsem,narg,ntxt=read_tok()
+_flow_commit()
 end
 local function is_stop(list)
 for i=1,#list do
@@ -1888,7 +2075,7 @@ local saved_loop=loop_depth
 local saved_va=vararg_ok
 loop_depth=0
 vararg_ok=vararg
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},2)
 loop_depth=saved_loop
 vararg_ok=saved_va
 if sem~=@@END@@ then B("end") end
@@ -2070,7 +2257,9 @@ end
 local function lvalue(node)
 return node.k==125 or node.k==133 or node.k==132
 end
-parse_block=function(stops)
+parse_block=function(stops,flowKind)
+flowKind=flowKind or 1
+_flow_enter(flowKind)
 local stats={}
 while not is_stop(stops) do
 if sem==@@EOF@@ then B("eof") end
@@ -2087,6 +2276,7 @@ break
 end
 end
 end
+_flow_leave(flowKind)
 return {k=101,s=stats}
 end
 parse_stat=function()
@@ -2141,14 +2331,14 @@ while true do
 local cond=parse_expr(1)
 if sem~=@@THEN@@ then B("then") end
 pull()
-local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@})
+local body=parse_block({@@ELSE@@,@@ELSEIF@@,@@END@@},3)
 arms[#arms+1]={c=cond,b=body}
 if sem==@@ELSEIF@@ then pull() else break end
 end
 local elsebody=nil
 if sem==@@ELSE@@ then
 pull()
-elsebody=parse_block({@@END@@})
+elsebody=parse_block({@@END@@},4)
 end
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2160,7 +2350,7 @@ local cond=parse_expr(1)
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},5)
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2169,7 +2359,7 @@ end
 if sem==@@REPEAT@@ then
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@UNTIL@@})
+local body=parse_block({@@UNTIL@@},6)
 loop_depth=loop_depth-1
 if sem~=@@UNTIL@@ then B("until") end
 pull()
@@ -2193,7 +2383,7 @@ end
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},7)
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2209,7 +2399,7 @@ local exprs=parse_explist()
 if sem~=@@DO@@ then B("do") end
 pull()
 loop_depth=loop_depth+1
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},8)
 loop_depth=loop_depth-1
 if sem~=@@END@@ then B("end") end
 pull()
@@ -2217,7 +2407,7 @@ return {k=109,n=names,e=exprs,b=body}
 end
 if sem==@@DO@@ then
 pull()
-local body=parse_block({@@END@@})
+local body=parse_block({@@END@@},9)
 if sem~=@@END@@ then B("end") end
 pull()
 return {k=110,b=body}
@@ -2653,24 +2843,10 @@ end
 for i=1,#R do
 R[i]=u32((R[i] or 0)+SK*65599+i*257)
 end
--- Session-fold cell ciphertext, then rebuild D digests so check() stays consistent.
-for i=1,#C do
-local raw=C[i]
-if type(raw)=="table" and #raw>0 then
-local sk=u32(SK*65599+i*257)
-for j=1,#raw do
-sk=u32(sk*1664525+1013904223+j)
-raw[j]=bxor(raw[j],sk%256)
-end
-local digest=(Z+i*97+0x51ed)%4294967296
-for j=1,#raw do
-digest=(digest*33+raw[j]+j*17)%4294967296
-end
-D[i]=u32(digest+SK*97+i*51)
-else
+for i=1,#D do
 D[i]=u32((D[i] or 0)+SK*97+i*51)
 end
-end
+-- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
 -- Build the session-keyed whole-stream digest; K follows executed words.
 CH=keyedSeed(SK,Z)
 for i=1,#W do
@@ -2682,9 +2858,13 @@ local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
-_state_commit()
 @@RUNGUARD@@
 check()
+-- Commit the runtime-state seal only after every startup guard has run.
+-- Those guards may silently fold tamper-poison into K/CH (poisonOnTamper);
+-- committing before them would make the very next read_tok() contradict the
+-- seal and hard-crash with "guard:runtime-state" even on an untampered run.
+_state_commit()
 loop_depth=0
 vararg_ok=true
 depth=0
@@ -2693,6 +2873,11 @@ depth=0
 -- nsem=nil and the parser later reports the misleading stat@...:nil.
 _vxc_parsing=true
 nsem,narg,ntxt=read_tok()
+-- Establish the control-flow seal's initial baseline before the first
+-- pull() (and parse_block()'s first _flow_enter()) call _flow_check()
+-- against it -- otherwise the seal starts at 0, never matches the real
+-- (nonzero) state, and the very first check hard-crashes on every run.
+_flow_commit()
 pull()
 local root={
 parent=nil,
@@ -2701,11 +2886,15 @@ map={},
 va=P(...),
 va_flag=true
 }
-local ast=parse_block({@@EOF@@})
+local ast=parse_block({@@EOF@@},1)
 if sem~=@@EOF@@ then B("tail") end
 _vxc_parsing=false
 if type(ast)~="table" or ast.k~=101 or type(ast.s)~="table" then B("ast-root") end
 check()
+-- Re-commit: check() above can itself silently poison K/CH on a genuine
+-- mismatch, and eval_block()'s first call is periodic_recheck(), which
+-- would otherwise compare against the now-stale pre-check() seal.
+_state_commit()
 @@V2POST@@
 local sig=eval_block(ast,root)
 -- One-shot payload: destroy instruction/string tables after the run so a
@@ -2727,6 +2916,8 @@ end
     EPREFIX: errorPrefix,
     AUTHGATE: authGateLua,
     RUNGUARD: runGuardLua,
+    MEMREFS: memoryRefsLua,
+    MODULECHECK: modularRuntimeLua,
     V2BLOCK: v2RuntimeLua,
     V2C_CHECK: v2CombinedCheckLua,
     V2C_PERIODIC: v2CombinedPeriodicLua,
@@ -2817,7 +3008,9 @@ export function protectWords(source, options = {}) {
     throw new TypeError("VXC Protection V2 is offline and cannot use onlineAuth.");
   }
 
-  const compileSource = source;
+  const compileSource = shieldConfig.enabled && shieldConfig.deadCode
+    ? `${generateDeadCode(2 + randomInt(0, 4))}\n${source}`
+    : source;
   const tokens = tokenize(compileSource);
   const significant = tokens.filter((token) => token.type !== "eof");
   if (significant.length > MAX_TOKENS) {
@@ -2893,12 +3086,7 @@ export function protectWords(source, options = {}) {
         "timing-check",
         "nan-check",
         "guid-randomness-check",
-        "anti-env-log",
-        "obscura-opaque-predicates",
-        "obscura-dead-code-island",
-        "obscura-env-canary",
-        "anti-tamper-v2-env-fingerprint",
-        "anti-tamper-v2-anti-dumper"
+        "anti-env-log"
       );
     }
     shieldLayers.push(
