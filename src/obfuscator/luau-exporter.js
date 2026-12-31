@@ -1074,8 +1074,10 @@ function chainStep(chain, pop, arg, index, salt) {
   return x;
 }
 
-function sealBytes(bytes, index, salt) {
-  let key = u32(salt * index + 2654435769);
+function sealBytes(bytes, index, salt, domain) {
+  // Domain separation keeps recipe metadata and literal fragments on distinct
+  // keystream domains while preserving the existing per-cell format.
+  let key = u32(salt * index + 2654435769 + domain * 2246822519);
   const out = [];
   for (let j = 0; j < bytes.length; j++) {
     key = u32(key * 1664525 + 1013904223 + j);
@@ -1128,11 +1130,13 @@ function splitPayload(text, rng) {
 // more complex version of this layer carried exactly this kind of
 // always-true-in-theory invariant that still broke real exports in
 // practice. Simpler and exactly as strong for this architecture.
-function encodeRecipe(cellIndices) {
-  const buf = Buffer.alloc(1 + cellIndices.length * 2);
-  buf[0] = cellIndices.length & 0xff;
+function encodeRecipe(cellIndices, semantic) {
+  // Recipe header: [semantic:u8][fragment-count:u8][indices:u16 LE...]
+  const buf = Buffer.alloc(2 + cellIndices.length * 2);
+  buf[0] = semantic & 0xff;
+  buf[1] = cellIndices.length & 0xff;
   for (let i = 0; i < cellIndices.length; i++) {
-    buf.writeUInt16LE(cellIndices[i] & 0xffff, 1 + i * 2);
+    buf.writeUInt16LE(cellIndices[i] & 0xffff, 2 + i * 2);
   }
   return buf;
 }
@@ -1218,10 +1222,10 @@ function buildProgram(tokens, seed) {
     const entry = rawCells[order[newIdx]];
     const cellIndex = newIdx + 1;
     if (entry.kind === "frag") {
-      cells[newIdx] = sealBytes(entry.bytes, cellIndex, salt);
+      cells[newIdx] = sealBytes(entry.bytes, cellIndex, salt, 2);
     } else {
       const mapped = entry.plan.fragIds.map((fid) => oldToNew[fid]);
-      cells[newIdx] = sealBytes(encodeRecipe(mapped), cellIndex, salt);
+      cells[newIdx] = sealBytes(encodeRecipe(mapped, words[entry.plan.wordIndex].semantic), cellIndex, salt, 1);
       words[entry.plan.wordIndex].arg = cellIndex;
     }
   }
@@ -1802,14 +1806,14 @@ K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
 -- Every payload word's operand points at a "recipe" cell, never directly at a
 -- literal: [n:u8][idx1:u16 LE]...[idxN:u16 LE], naming (shuffled, 1-based)
--- fragment-cell indices. _unseal_cell is the raw per-cell keystream step,
--- reused for both the recipe cell itself and each fragment cell it names, so
+-- fragment-cell indices. Recipe and fragment cells use separate keystream
+-- domains, and the recipe binds itself to the expected token semantic, so
 -- no single cell in the table -- recipe or fragment -- ever holds a complete
 -- literal on its own.
-local function _unseal_cell(i)
+local function _unseal_cell(i,domain)
 local raw=C[i]
 if raw==nil or type(raw)~="table" or T[i] then B("cell-state") return "" end
-local key=u32(Z*i+2654435769)
+local key=u32(Z*i+2654435769+(domain or 0)*2246822519)
 local out={}
 for j=1,#raw do
 key=u32(key*1664525+1013904223+(j-1))
@@ -1817,17 +1821,18 @@ out[j]=string.char(bxor(raw[j],key%256))
 end
 return table.concat(out)
 end
-local function G(i)
+local function G(i,expectedSemantic)
 if not _armed then
 _corrupt()
 if _vxc_mark then _vxc_mark(41) end
 return ""
 end
-local recipe=_unseal_cell(i)
-local n=string.byte(recipe,1)
-if n==nil or n<1 then B("cell-state") return "" end
+local recipe=_unseal_cell(i,1)
+local recipeSemantic=string.byte(recipe,1)
+local n=string.byte(recipe,2)
+if recipeSemantic==nil or recipeSemantic~=expectedSemantic or n==nil or n<1 or #recipe~=(2+n*2) then B("cell-type") return "" end
 local fidx={}
-local pos=2
+local pos=3
 for k=1,n do
 local lo=string.byte(recipe,pos)
 local hi=string.byte(recipe,pos+1)
@@ -1837,7 +1842,7 @@ pos=pos+2
 end
 local parts={}
 for k=1,n do
-parts[k]=_unseal_cell(fidx[k])
+parts[k]=_unseal_cell(fidx[k],2)
 end
 local decoded=table.concat(parts)
 -- Consume the recipe cell and every fragment cell it referenced; keep only
@@ -2022,7 +2027,7 @@ K=keyedStep(K,SK,pop,a,idx)
 pc=pc+1
 _state_commit()
 local text=nil
-if a~=NONE then text=G(a) end
+if a~=NONE then text=G(a,s) end
 return s,a,text
 end
 -- Control-flow integrity: tracks parser block entry/exit alongside the
