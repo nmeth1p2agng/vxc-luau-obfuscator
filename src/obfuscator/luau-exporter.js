@@ -1521,8 +1521,11 @@ end`
     if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
     if (config.executorCheck) guardCalls.push("if _vxc_executorcheck then _vxc_executorcheck() end");
     if (config.antiDebug) {
-      // Full env suite at run entry: debug + timing + NaN + GUID + env-log
+      // Full env suite at run entry: debug + timing + NaN + GUID + env-log (+ AT-V2 if enabled)
       guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
+    } else if (config.antiTamperV2) {
+      // AT-V2 alone when antiDebug is off
+      guardCalls.push("if _vxc_anti_tamper_v2 then pcall(_vxc_anti_tamper_v2) end");
     }
     if (
       config.requireGame ||
@@ -1557,6 +1560,10 @@ end`
     recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
     recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
     recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
+  }
+  if (protectedMode && config.antiTamperV2) {
+    // Heavy AT-V2 suite (task/signal/Drawing/debug probes) runs less often.
+    recheckParts.push("if vcount%((SK%43)+53)==0 and _vxc_anti_tamper_v2 then pcall(_vxc_anti_tamper_v2) end");
   }
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
@@ -3151,6 +3158,16 @@ export function protectWords(source, options = {}) {
         "anti-env-log"
       );
     }
+    if (shieldConfig.antiTamperV2) {
+      shieldLayers.push(
+        "anti-tamper-v2-env-fingerprint",
+        "anti-tamper-v2-anti-dumper",
+        "anti-tamper-v2-advanced-antihook",
+        "anti-tamper-v2-task-integrity",
+        "anti-tamper-v2-signal-bindable",
+        "anti-tamper-v2-drawing-probe"
+      );
+    }
     shieldLayers.push(
       "vm-word-instruction-encoding",
       "payload-lifetime-cleanup",
@@ -3230,6 +3247,7 @@ export function protectWords(source, options = {}) {
       trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
+      antiTamperV2: Boolean(shieldConfig.enabled && shieldConfig.antiTamperV2),
       poisonOnTamper: Boolean(shieldConfig.enabled && shieldConfig.poisonOnTamper),
       autoKick: Boolean(shieldConfig.enabled && shieldConfig.autoKick),
       placeLock: Boolean(shieldConfig.enabled && shieldConfig.lockPlace.length > 0),
