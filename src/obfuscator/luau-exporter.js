@@ -1098,13 +1098,13 @@ function splitPayload(text, rng) {
     if (remain <= 2) sz = remain;
     else {
       const maxSz = Math.min(5, remain);
-      sz = 1 + (rng() % maxSz);
+      sz = 1 + randomBelow(rng, maxSz);
     }
     chunks.push(bytes.subarray(i, i + sz));
     i += sz;
   }
   if (chunks.length === 1 && bytes.length > 2) {
-    const mid = 1 + (rng() % (bytes.length - 1));
+    const mid = 1 + randomBelow(rng, bytes.length - 1);
     return [bytes.subarray(0, mid), bytes.subarray(mid)];
   }
   // Cap extreme fragmentation (very long strings) to a sane cell count.
@@ -1146,9 +1146,26 @@ function makeRng(seed) {
   };
 }
 
+// Return an unbiased integer in [0, upperExclusive). Using `%` directly
+// introduces modulo bias whenever the range is not a divisor of 2^32.
+// Rejection sampling preserves deterministic builds for a given seed while
+// avoiding that avoidable skew in fragment, cell and opcode placement.
+function randomBelow(rng, upperExclusive) {
+  if (!Number.isSafeInteger(upperExclusive) || upperExclusive < 1 || upperExclusive > 0x100000000) {
+    throw new RangeError("Invalid transformation random range.");
+  }
+  const range = 0x100000000;
+  const limit = Math.floor(range / upperExclusive) * upperExclusive;
+  let value;
+  do {
+    value = rng() >>> 0;
+  } while (value >= limit);
+  return value % upperExclusive;
+}
+
 function buildProgram(tokens, seed) {
   const rng = makeRng(seed);
-  const salt = (rng() % 2147483646) + 1;
+  const salt = randomBelow(rng, 2147483646) + 1;
   const words = [];
   const significant = tokens.filter((token) => token.type !== "eof");
 
@@ -1188,7 +1205,7 @@ function buildProgram(tokens, seed) {
 
   const order = Array.from({ length: rawCells.length }, (_, i) => i);
   for (let i = order.length - 1; i > 0; i--) {
-    const j = rng() % (i + 1);
+    const j = randomBelow(rng, i + 1);
     [order[i], order[j]] = [order[j], order[i]];
   }
   const oldToNew = new Array(rawCells.length);
@@ -1216,7 +1233,7 @@ function buildProgram(tokens, seed) {
   const pops = [];
   const used = new Set();
   while (pops.length < 63) {
-    const pop = (rng() % 4000) + 1;
+    const pop = randomBelow(rng, 4000) + 1;
     if (!used.has(pop)) {
       used.add(pop);
       pops.push(pop);
