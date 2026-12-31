@@ -122,6 +122,25 @@ export class Dispatcher {
         this.registers.set(args[0], this.stack.pop());
         return pc + 1;
 
+      case OPCODES.GET_MEMBER: {
+        const object = this.stack.pop();
+        if (object === null || object === undefined) {
+          throw new TypeError(`Cannot read member '${args[0]}' from nil`);
+        }
+        this.stack.push(object[args[0]]);
+        return pc + 1;
+      }
+
+      case OPCODES.GET_INDEX: {
+        const key = this.stack.pop();
+        const object = this.stack.pop();
+        if (object === null || object === undefined) {
+          throw new TypeError("Cannot index nil value");
+        }
+        this.stack.push(object[key]);
+        return pc + 1;
+      }
+
       case OPCODES.BINARY: {
         const b = this.stack.pop();
         const a = this.stack.pop();
