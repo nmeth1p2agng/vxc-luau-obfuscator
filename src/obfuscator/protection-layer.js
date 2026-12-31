@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.js";
 
 /**
  * VXC SHIELD — Luau runtime protection layer.
@@ -15,9 +16,12 @@ import { createHash } from "node:crypto";
  *   6. per-build runtime symbol randomization and comment stripping
  *   7. optional watermark binding for leak tracing
  *   8. poisoned state + delayed auto-kick on tamper (anti delta-debug)
+ *   9. Anti-Tamper V2/V3 probes (advanced AntiHook, task integrity,
+ *      signal/BindableFunction, Drawing, env fingerprint) adapted from
+ *      the public Roblox Anti-Tamper collections
  */
 
-export const SHIELD_VERSION = "1.5.0";
+export const SHIELD_VERSION = "1.6.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -28,6 +32,7 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: false,
+    antiTamperV2: false,
     randomizeNames: false,
     concealProtection: true,
     requireGame: false,
@@ -43,6 +48,7 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: true,
+    antiTamperV2: true,
     randomizeNames: true,
     concealProtection: true,
     requireGame: false,
@@ -58,6 +64,7 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: true,
+    antiTamperV2: true,
     randomizeNames: true,
     concealProtection: true,
     requireGame: true,
@@ -170,6 +177,7 @@ export function normalizeProtection(input) {
     executorCheck: pick("executorCheck"),
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
+    antiTamperV2: pick("antiTamperV2"),
     randomizeNames: pick("randomizeNames"),
     concealProtection: pick("concealProtection"),
     requireGame: pick("requireGame"),
@@ -514,7 +522,7 @@ export function buildPrologueLua(config, errorPrefix) {
   const parts = [];
   parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
-local _vxc_executorcheck
+local _vxc_executorcheck,_vxc_anti_tamper_v2
 local _vxc_corrupt
 local _vxc_at_ref=nil
 local function _vxc_at_bind()
@@ -784,8 +792,24 @@ _timing()
 _nancheck()
 _guidcheck()
 _envlog()
+if type(_vxc_anti_tamper_v2)=="function" then pcall(_vxc_anti_tamper_v2) end
 end
 _vxc_envscan=_envscan`);
+  }
+
+  // Anti-Tamper V2/V3: advanced probes from the public Roblox Anti-Tamper
+  // collections (AntiHook advanced, task integrity, signal/BindableFunction,
+  // Drawing, env fingerprint). Soft-fail via _vxc_mark / _fail.
+  if (config.antiTamperV2) {
+    parts.push(buildAntiTamperV2Lua(1));
+    parts.push(`_vxc_anti_tamper_v2=_vxc_anti_tamper_v2`);
+    // If antiDebug is off, still expose a minimal envscan that runs AT-V2.
+    if (!config.antiDebug) {
+      parts.push(`local function _envscan()
+if type(_vxc_anti_tamper_v2)=="function" then pcall(_vxc_anti_tamper_v2) end
+end
+_vxc_envscan=_envscan`);
+    }
   }
 
   const hasLocks = config.lockPlace.length > 0 || config.lockUser.length > 0;
