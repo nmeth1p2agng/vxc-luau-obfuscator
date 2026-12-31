@@ -71,6 +71,87 @@ function requireJump(value, instructionCount, index) {
   }
 }
 
+// Static stack-flow validation prevents malformed bytecode from reaching the
+// dispatcher with too few operands and detects inconsistent stack states at
+// control-flow joins. This is validation, not a security boundary by itself.
+const MAX_STACK_DEPTH = 10_000;
+
+function stackEffect(instruction) {
+  const { op, args } = instruction;
+  switch (op) {
+    case OPCODES.LOAD_CONST:
+    case OPCODES.LOAD_VAR:
+      return { required: 0, delta: 1, terminal: false };
+    case OPCODES.STORE_VAR:
+    case OPCODES.POP:
+      return { required: 1, delta: -1, terminal: false };
+    case OPCODES.BINARY:
+    case OPCODES.GET_INDEX:
+      return { required: 2, delta: -1, terminal: false };
+    case OPCODES.UNARY:
+    case OPCODES.GET_MEMBER:
+      return { required: 1, delta: 0, terminal: false };
+    case OPCODES.CALL:
+      return { required: args[0] + 1, delta: -args[0], terminal: false };
+    case OPCODES.JUMP:
+      return { required: 0, delta: 0, terminal: false };
+    case OPCODES.JUMP_IF_FALSE:
+      return { required: 1, delta: -1, terminal: false };
+    case OPCODES.RETURN:
+      return { required: args[0], delta: -args[0], terminal: true };
+    default:
+      // SET_MEMBER and SET_INDEX are reserved but not executable yet.
+      throw new Error(`Unsupported VM opcode: ${op}`);
+  }
+}
+
+function validateStackFlow(instructions) {
+  if (instructions.length === 0) return true;
+
+  const depths = new Map([[0, 0]]);
+  const pending = [0];
+
+  while (pending.length) {
+    const pc = pending.pop();
+    if (pc === instructions.length) continue;
+
+    const depth = depths.get(pc);
+    const instruction = instructions[pc];
+    const effect = stackEffect(instruction);
+
+    if (depth < effect.required) {
+      throw new Error(`VM stack underflow at instruction ${pc}.`);
+    }
+
+    const nextDepth = depth + effect.delta;
+    if (nextDepth < 0 || nextDepth > MAX_STACK_DEPTH) {
+      throw new Error(`VM stack depth out of range at instruction ${pc}.`);
+    }
+
+    if (effect.terminal) continue;
+
+    const successors = instruction.op === OPCODES.JUMP
+      ? [instruction.args[0]]
+      : instruction.op === OPCODES.JUMP_IF_FALSE
+        ? [pc + 1, instruction.args[0]]
+        : [pc + 1];
+
+    for (const successor of successors) {
+      if (successor === instructions.length) continue;
+      if (depths.has(successor)) {
+        if (depths.get(successor) !== nextDepth) {
+          throw new Error(`Inconsistent VM stack depth at instruction ${successor}.`);
+        }
+      } else {
+        depths.set(successor, nextDepth);
+        pending.push(successor);
+      }
+    }
+  }
+
+  return true;
+}
+
 export function validateProgram(program) {
   if (
     !program ||
@@ -214,5 +295,6 @@ export function validateProgram(program) {
     }
   }
 
+  validateStackFlow(instructions);
   return true;
 }
