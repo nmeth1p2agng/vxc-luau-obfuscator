@@ -1625,6 +1625,10 @@ end`
       // AT-V2 alone when antiDebug is off
       guardCalls.push("if _vxc_anti_tamper_v2 then pcall(_vxc_anti_tamper_v2) end");
     }
+    if (config.decoyOnEnvLog) {
+      // Explicit, opt-in test signal only; do not infer logging from LogService.
+      guardCalls.push('if _vxc_envlog and _vxc_envlog() then print("ok you got the source SKID") return end');
+    }
     if (
       config.requireGame ||
       config.lockPlace.length > 0 ||
