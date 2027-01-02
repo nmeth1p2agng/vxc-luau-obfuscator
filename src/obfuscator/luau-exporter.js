@@ -1485,6 +1485,14 @@ function buildExternalProtectionLua(config) {
   if (config.executorCheck) {
     lines.push(`if type(string)~="table" or type(table)~="table" or type(math)~="table" or type(pcall)~="function" then _deny("runtime-environment") end`);
     lines.push(`if math.floor(1.9)~=1 or math.abs(-1)~=1 or string.byte("Z")~=90 or string.char(90)~="Z" or table.concat({"V","X","C"})~="VXC" then _deny("runtime-canary") end`);
+    // Capability-based Roblox/Luau check. Do not require executor-specific globals
+    // such as getgenv, debug.gethook, or fireproximityprompt: they are not required
+    // by ordinary Roblox scripts and can be absent in otherwise compatible runtimes.
+    lines.push(`local _g=game; if _g==nil or type(_g.GetService)~="function" then _deny("roblox-game-api") end`);
+    lines.push(`if type(Instance)~="table" or type(Instance.new)~="function" then _deny("roblox-instance-api") end`);
+    lines.push(`if type(task)~="table" or type(task.spawn)~="function" or type(task.defer)~="function" or type(task.wait)~="function" then _deny("roblox-task-api") end`);
+    lines.push(`local _okP,_players=pcall(function() return _g:GetService("Players") end); local _okR,_run=pcall(function() return _g:GetService("RunService") end); if not _okP or not _players or not _okR or not _run then _deny("roblox-services") end`);
+    lines.push(`if _players.LocalPlayer==nil or _run.Heartbeat==nil or workspace==nil then _deny("roblox-client-runtime") end`);
   }
   if (config.antiDebug) {
     lines.push(`if type(debug)=="table" and type(debug.gethook)=="function" then local _ok,_hook=pcall(debug.gethook); if _ok and _hook~=nil then _deny("debug-hook") end end`);
