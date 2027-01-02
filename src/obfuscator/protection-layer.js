@@ -28,7 +28,7 @@ import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.j
  *      the public Roblox Anti-Tamper collections
  */
 
-export const SHIELD_VERSION = "1.7.0";
+export const SHIELD_VERSION = "1.9.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -256,6 +256,9 @@ function packProgram(program, tag) {
   u32(program.header);
   u32(program.opcodeCheck);
   u32(program.chainCheck);
+  u32((program.chainCheck2 >>> 0) || 0);
+  u32(program.fingerprint >>> 0);
+  u32((program.payloadTag >>> 0) || 0);
 
   u32(program.words.length);
   for (const word of program.words) {
@@ -401,6 +404,9 @@ Z=_rb(4)
 H=_rb(4)
 MH=_rb(4)
 CH=_rb(4)
+CH2=_rb(4)
+PF=_rb(4)
+PT=_rb(4)
 local _nw=_rb(4)
 W={}
 R={}
@@ -1022,6 +1028,9 @@ export function parseShieldPayload(buffer) {
   const header = u32();
   const opcodeCheck = u32();
   const chainCheck = u32();
+  const chainCheck2 = u32();
+  const fingerprint = u32();
+  const payloadTag = u32();
 
   const wordCount = u32();
   const words = [];
@@ -1050,6 +1059,11 @@ export function parseShieldPayload(buffer) {
   const cellChecks = [];
   for (let i = 0; i < cellCount; i++) cellChecks.push(u32());
 
+  const blockSize = u8();
+  const blockCount = u32();
+  const blockChecks = [];
+  for (let i = 0; i < blockCount; i++) blockChecks.push(u32());
+
   const mapCount = u8();
   const map = {};
   for (let i = 0; i < mapCount; i++) {
@@ -1067,12 +1081,17 @@ export function parseShieldPayload(buffer) {
     header,
     opcodeCheck,
     chainCheck,
+    chainCheck2,
+    fingerprint,
+    payloadTag,
     wordCount,
     words,
     wordChecks,
     cellCount,
     cells,
     cellChecks,
+    blockSize,
+    blockChecks,
     map,
     tag,
     bytesConsumed: p,
