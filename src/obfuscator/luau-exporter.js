@@ -1184,65 +1184,18 @@ function chainStep(chain, pop, arg, index, salt) {
   return x;
 }
 
-/** Independent second chain (different constants) — dual-path integrity. */
-function chainSeed2(salt) {
-  return u32(salt * 11 + 0x51ed + 0x27d4eb2d);
-}
-
-function chainStep2(chain, pop, arg, index, salt) {
-  let x = u32(chain + salt * 3 + index * 211 + pop * 149 + arg * 83 + 23);
-  x = u32(x * 37 + 131);
-  x = u32(x * 65521 + salt * 193 + arg * 29 + 0x51ed);
-  x = u32(x * 37 + pop + 19);
-  x = u32(x * 41 + arg + 31);
-  x = u32(x * 263 + index * 23 + 43);
-  return x;
-}
-
 /**
  * Cross-layer program fingerprint: binds salt, header, map seal, build-time
- * chains, payload tag, and table sizes so a patch that only fixes one lane fails.
+ * chain, and table sizes so a patch that only fixes one lane still fails.
  */
-function programFingerprint({
-  salt,
-  header,
-  opcodeCheck,
-  chainCheck,
-  chainCheck2,
-  payloadTag,
-  wordCount,
-  cellCount
-}) {
+function programFingerprint({ salt, header, opcodeCheck, chainCheck, wordCount, cellCount }) {
   let x = u32(0xa511e9b3);
   x = u32(x * 33 + salt);
   x = u32(x * 65599 + header + 0x2f1b);
   x = u32(x * 33 + opcodeCheck + 17);
   x = u32(x * 257 + chainCheck + 29);
-  x = u32(x * 33 + (chainCheck2 || 0) + 47);
-  x = u32(x * 257 + (payloadTag || 0) + 61);
   x = u32(x * 33 + wordCount * 131 + cellCount * 17 + 0x51ed);
   x = u32(x * 65599 + salt * 19 + 11);
-  return x;
-}
-
-/**
- * Payload table tag: digest over raw word seals + cell seals + block seals +
- * map seal. Verified immediately after decode/unpack, before session fold.
- */
-function payloadTableTag({ salt, wordChecks, cellChecks, blockChecks, opcodeCheck }) {
-  let x = u32(salt * 0x9e3779b9 + 0xa511e9b3);
-  for (let i = 0; i < wordChecks.length; i++) {
-    x = u32(x * 33 + wordChecks[i] + (i + 1) * 17);
-  }
-  x = u32(x * 65599 + wordChecks.length * 131 + 0x2f1b);
-  for (let i = 0; i < cellChecks.length; i++) {
-    x = u32(x * 33 + cellChecks[i] + (i + 1) * 19);
-  }
-  x = u32(x * 257 + cellChecks.length * 97 + 29);
-  for (let i = 0; i < blockChecks.length; i++) {
-    x = u32(x * 33 + blockChecks[i] + (i + 1) * 23);
-  }
-  x = u32(x * 65599 + opcodeCheck + 0x51ed);
   return x;
 }
 
@@ -1427,15 +1380,12 @@ function buildProgram(tokens, seed) {
   }
 
   let chain = chainSeed(salt);
-  let chain2 = chainSeed2(salt);
   const packed = words.map((word, index) => {
     const pop = popBySemantic.get(word.semantic);
     chain = chainStep(chain, pop, word.arg, index, salt);
-    chain2 = chainStep2(chain2, pop, word.arg, index, salt);
     return packWord(pop, word.arg, index, salt);
   });
   const chainCheck = chain;
-  const chainCheck2 = chain2;
 
   for (let index = 0; index < packed.length; index++) {
     const word = packed[index];
@@ -1461,29 +1411,20 @@ function buildProgram(tokens, seed) {
   const blockChecks = Array.from({ length: blockCount }, (_, i) =>
     blockSeal(cellChecks, i + 1, BLOCK_SIZE, salt)
   );
-  const payloadTag = payloadTableTag({
-    salt,
-    wordChecks,
-    cellChecks,
-    blockChecks,
-    opcodeCheck
-  });
   const fingerprint = programFingerprint({
     salt,
     header,
     opcodeCheck,
     chainCheck,
-    chainCheck2,
-    payloadTag,
     wordCount: packed.length,
     cellCount: cells.length
   });
 
   return {
     salt, header, cells, words: packed, map,
-    wordChecks, cellChecks, opcodeCheck, chainCheck, chainCheck2,
+    wordChecks, cellChecks, opcodeCheck, chainCheck,
     blockChecks, blockSize: BLOCK_SIZE,
-    fingerprint, payloadTag
+    fingerprint
   };
 }
 
@@ -1625,9 +1566,7 @@ ${blockChecks}
 QB=${program.blockSize}
 MH=${program.opcodeCheck}
 CH=${program.chainCheck}
-CH2=${program.chainCheck2}
 PF=${program.fingerprint}
-PT=${program.payloadTag}
 NONE=${ARG_NONE}`;
   }
 
@@ -1912,13 +1851,12 @@ local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,T,MH,CH,CH2,PF,PT,NONE,Q,QB
+local Z,H,C,W,M,R,D,T,MH,CH,PF,NONE,Q,QB
 local pc=1
 local K=0
 local SK=0
 -- Session gate: decoder/payload only live while vx_run is active.
 local _armed=false
-local _decode_ok=false
 local _tok_n=0
 local _check_n=0
 local _state_stamp=0
@@ -1931,11 +1869,10 @@ if type(D)=="table" then for i=1,#D do D[i]=0 end end
 if type(Q)=="table" then for i=1,#Q do Q[i]=0 end end
 if type(T)=="table" then for k in pairs(T) do T[k]=nil end end
 if type(M)=="table" then for k in pairs(M) do M[k]=nil end end
-Z,H,MH,CH,CH2,PF,PT,SK=0,0,0,0,0,0,0,0
+Z,H,MH,CH,PF,SK=0,0,0,0,0,0
 K=0
 pc=1
 _armed=false
-_decode_ok=false
 _tok_n=0
 _check_n=0
 _state_stamp=0
@@ -2134,42 +2071,14 @@ end
 x=u32(x*65599+0x2f1b)
 return x
 end
-local function _programFingerprint(chainBuild,chainBuild2)
+local function _programFingerprint(chainBuild)
 local x=u32(0xa511e9b3)
 x=u32(x*33+Z)
 x=u32(x*65599+H+0x2f1b)
 x=u32(x*33+MH+17)
 x=u32(x*257+chainBuild+29)
-x=u32(x*33+(chainBuild2 or 0)+47)
-x=u32(x*257+(PT or 0)+61)
 x=u32(x*33+#W*131+#C*17+0x51ed)
 x=u32(x*65599+Z*19+11)
-return x
-end
--- Pre-session payload table tag (must run before R/D are session-folded).
-local function _verify_payload_tag()
-if type(PT)~="number" or type(R)~="table" or type(D)~="table" or type(Q)~="table" then B("guard:payload-tag-missing") end
-local x=u32(Z*0x9e3779b9+0xa511e9b3)
-for i=1,#R do x=u32(x*33+R[i]+i*17) end
-x=u32(x*65599+#R*131+0x2f1b)
-for i=1,#D do x=u32(x*33+D[i]+i*19) end
-x=u32(x*257+#D*97+29)
-for i=1,#Q do x=u32(x*33+Q[i]+i*23) end
-x=u32(x*65599+MH+0x51ed)
-if x~=PT then B("guard:payload-tag") end
-return true
-end
-local function keyedSeed2(key,salt)
-local x=u32(key*65521+salt*193+0x51ed)
-x=u32(x*37+key*19+salt*11+131)
-x=u32(x*263+0x27d4eb2d)
-return x
-end
-local function keyedStep2(chain,key,pop,arg,index)
-local x=u32(chain+key*65521+index*211+pop*149+arg*83)
-x=u32(x*65521+key+pop*101+23)
-x=u32(x*37+arg+index*19+31)
-x=u32(x*263+key*23+0x51ed)
 return x
 end
 local function check()
@@ -2181,10 +2090,8 @@ _wipe()
 B("guard:session")
 return
 end
-if not _decode_ok then B("guard:decode-gate") end
 local n=#W
 if type(PF)~="number" then B("guard:fingerprint-missing") end
-if type(CH2)~="number" then B("guard:chain2-missing") end
 if _mac15(0,n,0,Z)~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
 if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" then B("guard:tables") end
@@ -2197,11 +2104,9 @@ mapCount=mapCount+1
 end
 if mapCount~=63 then B("guard:map-cardinality") end
 if _mapSeal32()~=MH then B("guard:map-integrity") end
--- Reconstruct build-time dual chains for PF; session chains vs CH/CH2.
+-- Reconstruct build-time chain for cross-layer PF; session chain vs CH.
 local buildChain=u32(Z*7+0x2f1b+0x9e3779b1)
-local buildChain2=u32(Z*11+0x51ed+0x27d4eb2d)
 local chain=keyedSeed(SK,Z)
-local chain2=keyedSeed2(SK,Z)
 for i=1,n do
 local w=W[i]
 if type(w)~="number" or w<0 or w%1~=0 then B("guard:word-type") end
@@ -2221,18 +2126,10 @@ bx=u32(bx*65599+Z*257+pop*17+0x2f1b)
 bx=u32(bx*33+pop+7)
 bx=u32(bx*33+a+13)
 buildChain=u32(bx*257+(i-1)*19+29)
-local bx2=u32(buildChain2+Z*3+(i-1)*211+pop*149+a*83+23)
-bx2=u32(bx2*37+131)
-bx2=u32(bx2*65521+Z*193+a*29+0x51ed)
-bx2=u32(bx2*37+pop+19)
-bx2=u32(bx2*41+a+31)
-buildChain2=u32(bx2*263+(i-1)*23+43)
 chain=keyedStep(chain,SK,pop,a,i-1)
-chain2=keyedStep2(chain2,SK,pop,a,i-1)
 end
 if chain~=CH then B("guard:chain") end
-if chain2~=CH2 then B("guard:chain2") end
-if _programFingerprint(buildChain,buildChain2)~=PF then B("guard:fingerprint") end
+if _programFingerprint(buildChain)~=PF then B("guard:fingerprint") end
 for i=1,#C do
 local raw=C[i]
 if type(raw)~="table" then B("guard:cell-shape") end
@@ -2282,7 +2179,9 @@ end
 local function heartbeat()
 if not _armed then return end
 local n=#W
-if _mac15(0,n,0,Z)~=H then B("hb:header") end
+local x=(Z+n*3)%32768
+x=(x*33+7)%32768
+if x~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 _vxc_vm_dispatch(_vxc_vm_program[1])
 _vxc_vm_dispatch(_vxc_vm_program[2])
@@ -2311,7 +2210,7 @@ local parse_name,parse_funcbody,parse_prefix,apply_suffix
 local parse_args,parse_table,parse_ifexp,parse_atom
 local SELF=string.char(115,101,108,102)
 read_tok=function()
-if not _armed or not _decode_ok then
+if not _armed then
 _corrupt()
 if _vxc_mark then _vxc_mark(44) end
 return @@EOF@@,NONE,nil
@@ -2338,8 +2237,9 @@ local t=(w-mac)/32768
 local a=t%262144
 local pop=(t-a)/262144
 local idx=pc-1
--- Must use the same multi-round MAC as macOf/_mac15 at pack time.
-if mac~=_mac15(pop,a,idx,Z) then B("mac") end
+local x=(Z+idx*131+pop*17+a*3)%32768
+x=(x*33+7)%32768
+if x~=mac then B("mac") end
 local s=M[pop]
 if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
@@ -3195,12 +3095,9 @@ end
 return nil
 end
 _armed=true
-_decode_ok=false
 _tok_n=0
 _check_n=0
 pc=1
--- Verify payload table tag on RAW seals before any session fold.
-_verify_payload_tag()
 -- Per-session key from independent runtime entropy sources.
 -- tostring(table) is mixed as opaque text; no pointer format is assumed.
 do
@@ -3230,9 +3127,8 @@ for i=1,#D do
 D[i]=u32((D[i] or 0)+SK*97+i*51)
 end
 -- Cell bytes stay sealed; G() mixes SK into the keystream at decrypt time.
--- Build dual session-keyed whole-stream digests; K follows executed words.
+-- Build the session-keyed whole-stream digest; K follows executed words.
 CH=keyedSeed(SK,Z)
-CH2=keyedSeed2(SK,Z)
 for i=1,#W do
 local w=W[i]
 local mac=w%32768
@@ -3240,14 +3136,10 @@ local t=math.floor(w/32768)
 local a=t%262144
 local pop=math.floor(t/262144)
 CH=keyedStep(CH,SK,pop,a,i-1)
-CH2=keyedStep2(CH2,SK,pop,a,i-1)
 end
 K=keyedSeed(SK,Z)
-_decode_ok=true
 @@RUNGUARD@@
 check()
--- Require at least one successful full integrity pass before parse.
-if type(_check_n)~="number" or _check_n<1 then B("guard:min-check") end
 -- Commit the runtime-state seal only after every startup guard has run.
 -- Those guards may silently fold tamper-poison into K/CH (poisonOnTamper);
 -- committing before them would make the very next read_tok() contradict the
@@ -3467,13 +3359,9 @@ export function protectWords(source, options = {}) {
       "modular-opcode-validation",
       "modular-runtime-validation",
       "modular-entry-and-periodic-coordination",
-      "integrity-v10.3-multi-round-mac",
+      "integrity-v10.2-multi-round-mac",
       "integrity-cross-layer-fingerprint",
-      "integrity-strengthened-word-cell-block-seals",
-      "integrity-dual-chain",
-      "integrity-payload-table-tag",
-      "integrity-decode-gate",
-      "integrity-min-check-before-parse"
+      "integrity-strengthened-word-cell-block-seals"
     );
     if (
       shieldConfig.requireGame ||
