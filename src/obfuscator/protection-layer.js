@@ -4,6 +4,12 @@ import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.j
 /**
  * VXC SHIELD — Luau runtime protection layer.
  *
+ * Flow alignment (protect → encode → decode):
+ *   Protection is no longer an outer wrapper around an already-decoded
+ *   script. Source-level locks/watermark are injected before encode; the
+ *   runtime prologue activates *inside* vx_run after payload decode so
+ *   anti-dump, attestation and guards operate on post-decode VM state.
+ *
  * Adds, on top of the existing VXC-WORD-INSN VM:
  *   1. encrypted at-rest payload (instruction words, sealed cells, opcode map
  *      and check lanes are packed into a binary blob, XOR-encrypted with a
@@ -13,6 +19,7 @@ import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.j
  *   3. optional anti-debug / exploit-surface detection
  *   4. optional PlaceId / UserId locks and game requirement
  *   5. short-lived decoder-buffer cleanup and one-shot VM payload cleanup
+ *      (runs at end of unpack, still inside the decode session)
  *   6. per-build runtime symbol randomization and comment stripping
  *   7. optional watermark binding for leak tracing
  *   8. poisoned state + delayed auto-kick on tamper (anti delta-debug)
@@ -21,7 +28,7 @@ import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.j
  *      the public Roblox Anti-Tamper collections
  */
 
-export const SHIELD_VERSION = "1.6.0";
+export const SHIELD_VERSION = "1.7.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -94,7 +101,7 @@ const RENAME_CANDIDATES = Object.freeze([
   "_map", "_chunks", "_ci", "_cur", "_cn", "_acc", "_bits",
   "_n", "_v", "_d", "_x", "_p", "_rb", "_tl", "_tag", "_tb", "_S",
   "_armed", "_tok_n", "_check_n", "_wipe", "_run",
-  "_vxc_at_ref", "_vxc_at_bind", "_vxc_at_verify", "_vxc_executorcheck",
+  "_vxc_at_ref", "_vxc_at_bind", "_vxc_at_verify", "_vxc_executorcheck", "_vxc_executor_check",
   "_vxc_modules_check", "_vxc_v2c_check", "_vxc_parsing", "_vxc_soft",
   "_vxc_corrupt", "_vxc_mark", "_vxc_lock", "coreOk", "v2Ok",
   "opcodeCheck", "payloadCheck", "runtimeCheck", "instructionCheck"
@@ -522,7 +529,7 @@ export function buildPrologueLua(config, errorPrefix) {
   const parts = [];
   parts.push(`local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
-local _vxc_executorcheck,_vxc_anti_tamper_v2
+local _vxc_executorcheck,_vxc_executor_check,_vxc_anti_tamper_v2
 local _vxc_corrupt
 local _vxc_at_ref=nil
 local function _vxc_at_bind()
@@ -686,7 +693,8 @@ if _okRoot and _isRoot==false then _fail(114) end
 end
 end
 end
-_vxc_executorcheck=_executorcheck`);
+_vxc_executorcheck=_executorcheck
+_vxc_executor_check=_executorcheck`);
   }
 
   if (config.antiDebug) {
