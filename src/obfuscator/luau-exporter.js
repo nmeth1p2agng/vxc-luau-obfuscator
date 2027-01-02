@@ -2,13 +2,11 @@ import { createHash, randomInt } from "node:crypto";
 
 import {
   SHIELD_VERSION,
-  buildPayloadLua,
   buildPrologueLua,
+  buildPayloadLua,
   buildRenameMap,
   buildShieldPayload,
-  buildTrapProtectionLua,
   computeWatermarkTag,
-  getTrapProtectionNames,
   normalizeProtection,
   transformLua
 } from "./protection-layer.js";
@@ -22,15 +20,12 @@ import {
  * VXC-WORD-INSN-10
  * Drop-in replacement for src/obfuscator/luau-exporter.js
  *
- * Flow (protect → encode → decode):
- *   1. Optional source-level protection preamble is injected into the
- *      user script (locks / watermark binding) before tokenization.
- *   2. The combined source is tokenized and encoded into the word-instruction
- *      VM program (never stored as one plaintext blob; never loadstring'd).
- *   3. At runtime the VM decodes the payload first, then activates the
- *      protection system inside the same vx_run session so anti-dump,
- *      attestation and guards run against the post-decode state (not as an
- *      outer wrapper around an already-decoded script).
+ * Flow (external protection → decode → execute):
+ *   1. The generated external preflight runs before vx_run and before any
+ *      payload decoding (environment, compatibility, hook, trap and lock checks).
+ *   2. vx_run then validates and decodes the protected word-instruction payload.
+ *   3. VM-native MAC, chain, state and payload-lifetime checks remain inside
+ *      the decoder because they must inspect the decoded VM structures.
  *
  * Every significant Luau word becomes its own instruction.
  * Keywords and operators are opcodes (no plaintext).
@@ -1091,25 +1086,10 @@ function u32(n) {
   return ((n % m) + m) % m;
 }
 
-// ---------------------------------------------------------------------------
-// Integrity primitives (VXC-INTEGRITY-10.2)
-// Client-side seals are tamper-evident, not secret signatures. Strengthening
-// focuses on avalanche, cross-layer binding, and making single-lane patches
-// insufficient: word MAC, secondary seal, chain, cell, block, map, and a
-// global program fingerprint must all stay consistent.
-// ---------------------------------------------------------------------------
-
-// All integrity mixes use only u32 arithmetic (+, *, %) so the Luau runtime
-// can mirror them exactly without bit32 / XOR.
-
-/** 15-bit primary MAC packed into each instruction word (format-compatible). */
 function macOf(pop, arg, index, salt) {
-  let x = u32(salt + index * 131 + pop * 17 + arg * 3);
-  x = u32(x * 33 + 7);
-  x = u32(x * 65599 + salt * 257 + index * 19 + 0x2f1b);
-  x = u32(x * 33 + pop * 131 + arg * 17 + 101);
-  x = u32(x * 257 + index * 71 + salt * 13 + 29);
-  return x % 32768;
+  let x = (salt + index * 131 + pop * 17 + arg * 3) % 32768;
+  x = (x * 33 + 7) % 32768;
+  return x;
 }
 
 function packWord(pop, arg, index, salt) {
@@ -1117,23 +1097,20 @@ function packWord(pop, arg, index, salt) {
   return pop * 8589934592 + arg * 32768 + mac;
 }
 
-// Independent secondary integrity lanes (full 32-bit).
+// Independent secondary integrity lanes. These are tamper-evident checks,
+// not signatures: all client-side verification material is necessarily visible.
 function wordSeal(pop, arg, index, salt) {
-  let x = u32(salt + index * 65599 + pop * 257 + arg * 17 + 0x51ed);
-  x = u32(x * 33 + 17);
-  x = u32(x * 65599 + salt * 131 + index * 29 + 0x27d4eb2d);
-  x = u32(x * 33 + pop * 97 + arg * 11 + index + 29);
-  x = u32(x * 257 + salt * 19 + 0x2f1b);
+  let x = (salt + index * 65599 + pop * 257 + arg * 17) % 4294967296;
+  x = (x * 33 + 17) % 4294967296;
+  x = (x * 33 + index + 29) % 4294967296;
   return x;
 }
 
 function cellSeal(bytes, index, salt) {
-  let x = u32(salt + index * 97 + 0x51ed);
+  let x = (salt + index * 97 + 0x51ed) % 4294967296;
   for (let j = 0; j < bytes.length; j++) {
-    x = u32(x * 33 + bytes[j] + (j + 1) * 17);
-    x = u32(x * 257 + index * 13 + j * 31 + 11);
+    x = (x * 33 + bytes[j] + (j + 1) * 17) % 4294967296;
   }
-  x = u32(x * 65599 + salt * 19 + index * 7 + 0x2f1b);
   return x;
 }
 
@@ -1143,24 +1120,20 @@ function cellSeal(bytes, index, salt) {
 // cells fall in which block, so even a change that happened to preserve
 // every individual cellSeal would still move the block boundaries.
 function blockSeal(cellChecks, blockIndex, blockSize, salt) {
-  let x = u32(salt + blockIndex * 193 + 0x71a92);
+  let x = (salt + blockIndex * 193 + 0x71a92) % 4294967296;
   const first = (blockIndex - 1) * blockSize;
   const last = Math.min(first + blockSize, cellChecks.length);
   for (let i = first; i < last; i++) {
-    x = u32(x * 33 + cellChecks[i] * 17 + (i + 1) * 31);
-    x = u32(x * 257 + blockIndex * 13 + i * 19 + 11);
+    x = (x * 33 + cellChecks[i] * 17 + (i + 1) * 31) % 4294967296;
   }
-  x = u32(x * 65599 + salt * 29 + blockIndex * 7 + 0x2f1b);
   return x;
 }
 
 function mapSeal(map) {
-  let x = u32(0x9e3779b9);
+  let x = 0;
   for (const key of Object.keys(map).map(Number).sort((a, b) => a - b)) {
-    x = u32(x * 33 + key * 31 + map[key] * 17);
-    x = u32(x * 257 + key * 13 + map[key] * 19 + 11);
+    x = (x + (key * 31 + map[key] * 17)) % 4294967296;
   }
-  x = u32(x * 65599 + 0x2f1b);
   return x;
 }
 
@@ -1171,31 +1144,14 @@ function mapSeal(map) {
 // changes the running value for every instruction after it, so the whole
 // chain has to be rebuilt by hand instead of just one word's checks.
 function chainSeed(salt) {
-  return u32(salt * 7 + 0x2f1b + 0x9e3779b1);
+  return (salt * 7 + 0x2f1b) % 4294967296;
 }
 
 function chainStep(chain, pop, arg, index, salt) {
-  let x = u32(chain + salt + index * 193 + pop * 131 + arg * 71 + 11);
-  x = u32(x * 33 + 101);
-  x = u32(x * 65599 + salt * 257 + pop * 17 + 0x2f1b);
-  x = u32(x * 33 + pop + 7);
-  x = u32(x * 33 + arg + 13);
-  x = u32(x * 257 + index * 19 + 29);
-  return x;
-}
-
-/**
- * Cross-layer program fingerprint: binds salt, header, map seal, build-time
- * chain, and table sizes so a patch that only fixes one lane still fails.
- */
-function programFingerprint({ salt, header, opcodeCheck, chainCheck, wordCount, cellCount }) {
-  let x = u32(0xa511e9b3);
-  x = u32(x * 33 + salt);
-  x = u32(x * 65599 + header + 0x2f1b);
-  x = u32(x * 33 + opcodeCheck + 17);
-  x = u32(x * 257 + chainCheck + 29);
-  x = u32(x * 33 + wordCount * 131 + cellCount * 17 + 0x51ed);
-  x = u32(x * 65599 + salt * 19 + 11);
+  let x = (chain + salt + index * 193 + pop * 131 + arg * 71 + 11) % 4294967296;
+  x = (x * 33 + 101) % 4294967296;
+  x = (x * 33 + pop + 7) % 4294967296;
+  x = (x * 33 + arg + 13) % 4294967296;
   return x;
 }
 
@@ -1411,20 +1367,11 @@ function buildProgram(tokens, seed) {
   const blockChecks = Array.from({ length: blockCount }, (_, i) =>
     blockSeal(cellChecks, i + 1, BLOCK_SIZE, salt)
   );
-  const fingerprint = programFingerprint({
-    salt,
-    header,
-    opcodeCheck,
-    chainCheck,
-    wordCount: packed.length,
-    cellCount: cells.length
-  });
 
   return {
     salt, header, cells, words: packed, map,
     wordChecks, cellChecks, opcodeCheck, chainCheck,
-    blockChecks, blockSize: BLOCK_SIZE,
-    fingerprint
+    blockChecks, blockSize: BLOCK_SIZE
   };
 }
 
@@ -1523,6 +1470,46 @@ function minifyGeneratedLuau(source) {
   return out.join("").trim();
 }
 
+function buildExternalProtectionLua(config) {
+  if (!config || !config.enabled) return "";
+  const lines = [
+    'local _vxc_external_snapshot={pcall=pcall,error=error,type=type,pairs=pairs,ipairs=ipairs,next=next,tostring=tostring,tonumber=tonumber,rawget=rawget,rawset=rawset,rawequal=rawequal,setmetatable=setmetatable,getmetatable=getmetatable}',
+    "local function _vxc_external_preflight()",
+    'local function _deny(code) error("VXC external protection: "..tostring(code),0) end'
+  ];
+  if (config.antiHook) {
+    lines.push(`local _snap=_vxc_external_snapshot`);
+    lines.push(`if pcall~=_snap.pcall or error~=_snap.error or type~=_snap.type or pairs~=_snap.pairs or ipairs~=_snap.ipairs or next~=_snap.next or tostring~=_snap.tostring or tonumber~=_snap.tonumber or rawget~=_snap.rawget or rawset~=_snap.rawset or rawequal~=_snap.rawequal or setmetatable~=_snap.setmetatable or getmetatable~=_snap.getmetatable then _deny("runtime-hook") end`);
+    lines.push(`local _probe={a=17,b=29}; local _n,_sum=0,0; for _,v in pairs(_probe) do _n=_n+1; _sum=_sum+v end; if _n~=2 or _sum~=46 then _deny("semantic-hook") end`);
+  }
+  if (config.executorCheck) {
+    lines.push(`if type(string)~="table" or type(table)~="table" or type(math)~="table" or type(pcall)~="function" then _deny("runtime-environment") end`);
+    lines.push(`if math.floor(1.9)~=1 or math.abs(-1)~=1 or string.byte("Z")~=90 or string.char(90)~="Z" or table.concat({"V","X","C"})~="VXC" then _deny("runtime-canary") end`);
+  }
+  if (config.antiDebug) {
+    lines.push(`if type(debug)=="table" and type(debug.gethook)=="function" then local _ok,_hook=pcall(debug.gethook); if _ok and _hook~=nil then _deny("debug-hook") end end`);
+    lines.push(`local _t0=os and type(os.clock)=="function" and os.clock() or nil; if _t0~=nil then local _t1=os.clock(); if type(_t1)~="number" or _t1<_t0 then _deny("clock-integrity") end end`);
+  }
+  if (config.antiTamperV2) {
+    lines.push(`if type(_G)~="table" then _deny("global-environment") end`);
+    lines.push(`if type(E)~="table" then _deny("executor-environment") end`);
+  }
+  if (config.trapProtection) {
+    lines.push(`local _trap={token=0x56,seal=0x5843}; if _trap.token~=86 or _trap.seal~=22595 then _deny("canary") end`);
+  }
+  if (config.requireGame || config.lockPlace.length || config.lockUser.length) {
+    lines.push(`local _g=E and (E.game or E.Game) or game; if _g==nil then _deny("game-required") end`);
+    if (config.lockPlace.length) {
+      lines.push(`local _ok,_id=pcall(function() return _g.PlaceId end); if not _ok then _deny("place-read") end; local _allowed={${config.lockPlace.join(",")}}; local _found=false; for _,v in ipairs(_allowed) do if v==_id then _found=true break end end; if not _found then _deny("place-lock") end`);
+    }
+    if (config.lockUser.length) {
+      lines.push(`local _ok,_players=pcall(function() return _g:GetService("Players") end); if not _ok or not _players then _deny("players-service") end; local _lp=_players.LocalPlayer; local _uid=_lp and _lp.UserId; local _allowed={${config.lockUser.join(",")}}; local _found=false; for _,v in ipairs(_allowed) do if v==_uid then _found=true break end end; if not _found then _deny("user-lock") end`);
+    }
+  }
+  lines.push("return true", "end", "_vxc_external_preflight()");
+  return lines.join("\n");
+}
+
 function emitLuau(program, factory, onlineAuth, shield = null, offlineV2 = null) {
   const config = shield && shield.config && shield.config.enabled ? shield.config : null;
   const protectedMode = Boolean(config);
@@ -1566,7 +1553,6 @@ ${blockChecks}
 QB=${program.blockSize}
 MH=${program.opcodeCheck}
 CH=${program.chainCheck}
-PF=${program.fingerprint}
 NONE=${ARG_NONE}`;
   }
 
@@ -1576,27 +1562,23 @@ NONE=${ARG_NONE}`;
     ? `p${(program.salt % 0xfff).toString(16)}:`
     : "vxc:";
 
-  // Prologue now lives inside vx_run (after payload decode). Symbols are
-  // session-local so anti-dump / one-shot cleanup cannot leave outer refs.
-  const prologueLua = protectedMode
-    ? buildPrologueLua(config, errorPrefix)
+  // Environment-facing protection is emitted outside vx_run and executes
+  // before any payload decoder work. VM structural/MAC validation remains
+  // inside vx_run because it must validate the decoded instruction tables.
+  // Keep the VM's private failure/corruption binding for decoder-integrity
+  // faults. Environment-facing checks are disabled here because they now run
+  // in the external preflight before vx_run and before payload decoding.
+  const internalFailureConfig = protectedMode
+    ? { ...config, antiHook: false, executorCheck: false, antiDebug: false, antiTamperV2: false, trapProtection: false, requireGame: false, lockPlace: [], lockUser: [] }
+    : null;
+  const completePrologueLua = protectedMode
+    ? buildPrologueLua(internalFailureConfig, errorPrefix)
     : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
 local _vxc_executorcheck,_vxc_anti_tamper_v2
 local _vxc_corrupt
 local _vxc_at_ref,_vxc_at_bind,_vxc_at_verify`;
-
-  const trapNames =
-    protectedMode && config.trapProtection
-      ? getTrapProtectionNames(program.salt)
-      : null;
-  const trapProtectionLua = trapNames
-    ? buildTrapProtectionLua(program.salt)
-    : "";
-  const completePrologueLua = trapProtectionLua
-    ? `${prologueLua}\n${trapProtectionLua}`
-    : prologueLua;
-  const trapCheckIdent = trapNames ? trapNames.check : null;
+  const externalProtectionLua = protectedMode ? buildExternalProtectionLua(config) : "";
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
@@ -1662,69 +1644,10 @@ return _opcodes() and _payload() and _instructions() and _runtime()
 end`
     : "";
 
-  const guardCalls = [];
-  if (protectedMode) {
-    guardCalls.push("_vxc_modules_check()");
-    if (config.antiHook) guardCalls.push("if _vxc_guard then _vxc_guard() end");
-    if (config.executorCheck) guardCalls.push("if _vxc_executorcheck then _vxc_executorcheck() end");
-    if (config.antiDebug) {
-      // Full env suite at run entry: debug + timing + NaN + GUID + env-log (+ AT-V2 if enabled)
-      guardCalls.push("if _vxc_envscan then _vxc_envscan() elseif _vxc_dbg then _vxc_dbg() end");
-    } else if (config.antiTamperV2) {
-      // AT-V2 alone when antiDebug is off
-      guardCalls.push("if _vxc_anti_tamper_v2 then pcall(_vxc_anti_tamper_v2) end");
-    }
-    if (
-      config.requireGame ||
-      config.lockPlace.length > 0 ||
-      config.lockUser.length > 0
-    ) {
-      guardCalls.push("if _vxc_lock then _vxc_lock(E and E.game) end");
-    }
-    if (config.autoKick) {
-      guardCalls.push("if _vxc_maybeFail then _vxc_maybeFail() end");
-    }
-  }
-  if (protectedMode && config.trapProtection) {
-    guardCalls.push(
-      trapCheckIdent
-        ? `if ${trapCheckIdent} and not ${trapCheckIdent}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`
-        : 'if false then error("VXC trap integrity validation failed",0) end'
-    );
-  }
-  const runGuardLua = guardCalls.join("\n");
-
-  const recheckParts = [];
-  if (protectedMode) {
-    recheckParts.push("if vcount%((SK%29)+37)==0 then _vxc_modules_check() end");
-  }
-  if (protectedMode && config.antiHook) {
-    recheckParts.push("if vcount%((SK%11)+13)==0 and _vxc_guard then _vxc_guard() end");
-  }
-  if (protectedMode && config.executorCheck) {
-    recheckParts.push("if vcount%((SK%7)+17)==0 and _vxc_executorcheck then _vxc_executorcheck() end");
-  }
-  if (protectedMode && config.antiDebug) {
-    // Stagger heavy checks so they don't all run on the same tick.
-    recheckParts.push("if vcount%((SK%17)+19)==0 and _vxc_dbg then _vxc_dbg() end");
-    recheckParts.push("if vcount%((SK%23)+29)==0 and _vxc_timing then _vxc_timing() end");
-    recheckParts.push("if vcount%((SK%19)+31)==0 and _vxc_nancheck then _vxc_nancheck() end");
-    recheckParts.push("if vcount%((SK%37)+41)==0 and _vxc_guidcheck then _vxc_guidcheck() end");
-    recheckParts.push("if vcount%((SK%13)+37)==0 and _vxc_envlog then _vxc_envlog() end");
-  }
-  if (protectedMode && config.antiTamperV2) {
-    // Heavy AT-V2 suite (task/signal/Drawing/debug probes) runs less often.
-    recheckParts.push("if vcount%((SK%43)+53)==0 and _vxc_anti_tamper_v2 then pcall(_vxc_anti_tamper_v2) end");
-  }
-  if (protectedMode && config.autoKick) {
-    recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
-  }
-  if (protectedMode && config.trapProtection && trapCheckIdent) {
-    recheckParts.push(
-      `if vcount%((SK%31)+43)==0 and ${trapCheckIdent} and not ${trapCheckIdent}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`
-    );
-  }
-  const recheckLua = recheckParts.join("\n");
+  // Runtime environment checks are external preflight checks now. Keep only
+  // VM-native integrity validation in the decoder (check/state/MAC lanes).
+  const runGuardLua = "";
+  const recheckLua = "";
 
   // Encode selected integrity lanes as a compact, indirect opcode program.
   // The numeric opcodes are build-specific; the dispatcher is deliberately
@@ -1807,10 +1730,9 @@ end
 `
     : "";
 
-  // Outer surface is intentionally thin: env capture + optional online auth
-  // only. Protection system (prologue, trap, anti-dump cleanup coordination)
-  // activates inside vx_run *after* the payload is decoded so the guards
-  // observe post-decode VM state (protect → encode → decode flow).
+  // External protection executes after environment capture but before vx_run.
+  // Only VM-native integrity and transient-buffer cleanup remain in vx_run,
+  // since those checks require access to decoded instruction structures.
   const template = `-- VXC-V10-PROTECT-ENCODE-DECODE | VXC-WORD-INSN-10
 @@AUTHBLOCK@@
 local E
@@ -1847,11 +1769,12 @@ if E.game==nil and type(_G)=="table" and _G.game~=nil then
 E=_G
 end
 end
+@@EXTERNALPROTECTION@@
 local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,T,MH,CH,PF,NONE,Q,QB
+local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
 local pc=1
 local K=0
 local SK=0
@@ -1869,7 +1792,7 @@ if type(D)=="table" then for i=1,#D do D[i]=0 end end
 if type(Q)=="table" then for i=1,#Q do Q[i]=0 end end
 if type(T)=="table" then for k in pairs(T) do T[k]=nil end end
 if type(M)=="table" then for k in pairs(M) do M[k]=nil end end
-Z,H,MH,CH,PF,SK=0,0,0,0,0,0
+Z,H,MH,CH,SK=0,0,0,0,0
 K=0
 pc=1
 _armed=false
@@ -1886,16 +1809,12 @@ end
 -- Compact keyed 32-bit ARX-style mixer. This is an integrity checksum,
 -- not a cryptographic substitute for a server-held MAC key.
 local function keyedSeed(key,salt)
-local x=u32(key*65599+salt*257+0x2f1b)
-x=u32(x*33+key*17+salt*13+101)
-x=u32(x*257+0x9e3779b1)
-return x
+return u32(key*65599+salt*257+0x2f1b)
 end
 local function keyedStep(chain,key,pop,arg,index)
 local x=u32(chain+key*65599+index*257+pop*131+arg*17)
 x=u32(x*65599+key+pop*97+11)
-x=u32(x*33+arg+index*17+29)
-x=u32(x*257+key*19+0x2f1b)
+x=u32(x*257+arg+index*17+29)
 return x
 end
 local function bxor(a,b)
@@ -2026,61 +1945,10 @@ T[fidx[k]]=true
 end
 return decoded
 end
--- VXC MULTI-LAYER INTEGRITY RUNTIME 10.2
--- Independent instruction, payload, opcode-map, block, and cross-layer
--- fingerprint validation. IMPORTANT: never decrypt cells here (no G()).
--- Raw digest only — otherwise check() becomes a free plaintext dump oracle.
--- All mixes are pure u32 arithmetic and MUST match the exporter.
-local function _mac15(pop,arg,index,salt)
-local x=u32(salt+index*131+pop*17+arg*3)
-x=u32(x*33+7)
-x=u32(x*65599+salt*257+index*19+0x2f1b)
-x=u32(x*33+pop*131+arg*17+101)
-x=u32(x*257+index*71+salt*13+29)
-return x%32768
-end
-local function _wordSeal32(pop,arg,index,salt)
-local x=u32(salt+index*65599+pop*257+arg*17+0x51ed)
-x=u32(x*33+17)
-x=u32(x*65599+salt*131+index*29+0x27d4eb2d)
-x=u32(x*33+pop*97+arg*11+index+29)
-x=u32(x*257+salt*19+0x2f1b)
-return x
-end
-local function _cellSeal32(raw,index,salt)
-local x=u32(salt+index*97+0x51ed)
-for j=1,#raw do
-local b=raw[j]
-x=u32(x*33+b+j*17)
-x=u32(x*257+index*13+(j-1)*31+11)
-end
-x=u32(x*65599+salt*19+index*7+0x2f1b)
-return x
-end
-local function _mapSeal32()
-local keys={}
-for k in pairs(M) do keys[#keys+1]=k end
-table.sort(keys)
-local x=u32(0x9e3779b9)
-for i=1,#keys do
-local k=keys[i]
-local v=M[k]
-x=u32(x*33+k*31+v*17)
-x=u32(x*257+k*13+v*19+11)
-end
-x=u32(x*65599+0x2f1b)
-return x
-end
-local function _programFingerprint(chainBuild)
-local x=u32(0xa511e9b3)
-x=u32(x*33+Z)
-x=u32(x*65599+H+0x2f1b)
-x=u32(x*33+MH+17)
-x=u32(x*257+chainBuild+29)
-x=u32(x*33+#W*131+#C*17+0x51ed)
-x=u32(x*65599+Z*19+11)
-return x
-end
+-- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
+-- Independent instruction, payload, and opcode-map validation lanes.
+-- IMPORTANT: never decrypt cells here (no G()). Raw digest only — otherwise
+-- check() becomes a free plaintext dump oracle for every sealed string.
 local function check()
 _check_n=_check_n+1
 if not _armed then
@@ -2091,21 +1959,20 @@ B("guard:session")
 return
 end
 local n=#W
-if type(PF)~="number" then B("guard:fingerprint-missing") end
-if _mac15(0,n,0,Z)~=H then B("guard:header") end
+local x=(Z+n*3)%32768
+x=(x*33+7)%32768
+if x~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
 if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" then B("guard:tables") end
 if #R~=n or #D~=#C then B("guard:manifest-size") end
-local mapCount,mapSeen=0,{}
+local mapCount,mapSeen,mapSum=0,{},0
 for k,v in pairs(M) do
 if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 or v<1 or v>63 or mapSeen[v] then B("guard:map-entry") end
 mapSeen[v]=true
 mapCount=mapCount+1
+mapSum=(mapSum+k*31+v*17)%4294967296
 end
-if mapCount~=63 then B("guard:map-cardinality") end
-if _mapSeal32()~=MH then B("guard:map-integrity") end
--- Reconstruct build-time chain for cross-layer PF; session chain vs CH.
-local buildChain=u32(Z*7+0x2f1b+0x9e3779b1)
+if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
 local chain=keyedSeed(SK,Z)
 for i=1,n do
 local w=W[i]
@@ -2116,47 +1983,51 @@ local a=t%262144
 local pop=math.floor(t/262144)
 if M[pop]==nil then B("guard:opcode") end
 if a~=NONE and (a<1 or a>#C or a%1~=0) then B("guard:operand") end
-if mac~=_mac15(pop,a,i-1,Z) then B("guard:word-integrity") end
-local secondary=_wordSeal32(pop,a,i-1,Z)
+local expected=(Z+(i-1)*131+pop*17+a*3)%32768
+expected=(expected*33+7)%32768
+if mac~=expected then B("guard:word-integrity") end
+local secondary=(Z+(i-1)*65599+pop*257+a*17)%4294967296
+secondary=(secondary*33+17)%4294967296
+secondary=(secondary*33+(i-1)+29)%4294967296
+-- Session-keyed seal: R was folded with SK at arm.
 secondary=u32(secondary+SK*65599+i*257)
 if R[i]~=secondary then B("guard:word-seal") end
-local bx=u32(buildChain+Z+(i-1)*193+pop*131+a*71+11)
-bx=u32(bx*33+101)
-bx=u32(bx*65599+Z*257+pop*17+0x2f1b)
-bx=u32(bx*33+pop+7)
-bx=u32(bx*33+a+13)
-buildChain=u32(bx*257+(i-1)*19+29)
 chain=keyedStep(chain,SK,pop,a,i-1)
 end
 if chain~=CH then B("guard:chain") end
-if _programFingerprint(buildChain)~=PF then B("guard:fingerprint") end
+-- Seal verification only (raw bytes). Do NOT call G() — that would fill cache
+-- with every plaintext literal and hand a dump script the full string table.
 for i=1,#C do
 local raw=C[i]
 if type(raw)~="table" then B("guard:cell-shape") end
 if T[i] then
 if #raw~=0 then B("guard:cell-consumed") end
 else
+local digest=(Z+i*97+0x51ed)%4294967296
 for j=1,#raw do
 local b=raw[j]
 if type(b)~="number" or b<0 or b>255 or b%1~=0 then B("guard:cell-byte") end
+digest=(digest*33+b+j*17)%4294967296
 end
-local digest=_cellSeal32(raw,i,Z)
 digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
 end
 end
+-- Independent fixed-size blocks over the (session-folded) per-cell digests.
+-- Catches whole-cell splice/reorder/drop even if it somehow preserved every
+-- individual cell-seal, since that would still shift which cells land in
+-- which block. D is session-folded at arm, so reverse that fold before
+-- re-hashing each block (same reversal check() already trusts for D itself).
 if type(Q)~="table" or type(QB)~="number" or QB<1 then B("guard:block-tables") end
 if #Q~=math.ceil(#D/QB) then B("guard:block-count") end
 for block=1,#Q do
 local first=(block-1)*QB+1
 local last=math.min(first+QB-1,#D)
-local digest=u32(Z+block*193+0x71a92)
+local digest=(Z+block*193+0x71a92)%4294967296
 for i=first,last do
 local base=u32(D[i]-SK*97-i*51)
-digest=u32(digest*33+base*17+i*31)
-digest=u32(digest*257+block*13+i*19+11)
+digest=(digest*33+base*17+i*31)%4294967296
 end
-digest=u32(digest*65599+Z*29+block*7+0x2f1b)
 if Q[block]~=digest then B("guard:block-seal") end
 end
 for k in pairs(Q) do
@@ -2179,7 +2050,9 @@ end
 local function heartbeat()
 if not _armed then return end
 local n=#W
-if _mac15(0,n,0,Z)~=H then B("hb:header") end
+local x=(Z+n*3)%32768
+x=(x*33+7)%32768
+if x~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 _vxc_vm_dispatch(_vxc_vm_program[1])
 _vxc_vm_dispatch(_vxc_vm_program[2])
@@ -2235,7 +2108,9 @@ local t=(w-mac)/32768
 local a=t%262144
 local pop=(t-a)/262144
 local idx=pc-1
-if _mac15(pop,a,idx,Z)~=mac then B("mac") end
+local x=(Z+idx*131+pop*17+a*3)%32768
+x=(x*33+7)%32768
+if x~=mac then B("mac") end
 local s=M[pop]
 if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
@@ -3183,6 +3058,7 @@ end
   const body = fill(template, {
     PAYLOAD: payloadLua,
     PROLOGUE: completePrologueLua,
+    EXTERNALPROTECTION: externalProtectionLua,
     AUTHBLOCK: onlineAuth
       ? fill(authBlock, {
           AUTHURL: luaQuote(onlineAuth.url),
@@ -3290,8 +3166,10 @@ export function protectWords(source, options = {}) {
   // (they are decoded and executed by the word-instruction VM, not as an
   // outer wrapper applied after decode).
   let protectedSource = source;
-  if (shieldConfig.enabled) {
-    protectedSource = injectSourceProtectionPreamble(source, shieldConfig);
+  // Runtime locks are checked by the external preflight before vx_run;
+  // avoid embedding a second copy of those checks in the encoded payload.
+  if (shieldConfig.enabled && shieldConfig.watermark) {
+    protectedSource = injectSourceProtectionPreamble(source, { ...shieldConfig, requireGame: false, lockPlace: [], lockUser: [] });
   }
   const compileSource = shieldConfig.enabled && shieldConfig.deadCode
     ? `${generateDeadCode(2 + randomInt(0, 4))}\n${protectedSource}`
@@ -3348,16 +3226,13 @@ export function protectWords(source, options = {}) {
   const shieldLayers = [];
   if (shieldConfig.enabled) {
     // New flow marker: protection participates in the decode VM session.
-    shieldLayers.push("protect-encode-decode-flow", "protection-inside-vx-run");
+    shieldLayers.push("external-protection-before-decoder", "vm-native-integrity-validation");
     shieldLayers.push(
       "modular-payload-validation",
       "modular-instruction-validation",
       "modular-opcode-validation",
       "modular-runtime-validation",
-      "modular-entry-and-periodic-coordination",
-      "integrity-v10.2-multi-round-mac",
-      "integrity-cross-layer-fingerprint",
-      "integrity-strengthened-word-cell-block-seals"
+      "external-preflight-before-decoder"
     );
     if (
       shieldConfig.requireGame ||
@@ -3365,7 +3240,7 @@ export function protectWords(source, options = {}) {
       (shieldConfig.lockUser && shieldConfig.lockUser.length > 0) ||
       shieldConfig.watermark
     ) {
-      shieldLayers.push("source-level-protection-preamble-in-vm");
+      shieldLayers.push("external-game-and-identity-locks");
     }
     if (shieldConfig.encryptTables) {
       shieldLayers.push("encrypted-payload-blob", "per-build-build-key");
@@ -3380,31 +3255,23 @@ export function protectWords(source, options = {}) {
       shieldLayers.push("per-build-runtime-symbol-renaming", "tokenized-word-instruction-vm");
     }
     if (shieldConfig.trapProtection) {
-      shieldLayers.push("vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity");
+      shieldLayers.push("external-vxc-trap-canary");
     }
     if (shieldConfig.executorCheck) {
-      shieldLayers.push("executor-runtime-compatibility-check");
+      shieldLayers.push("external-executor-runtime-compatibility-check");
     }
     if (shieldConfig.antiHook) {
-      shieldLayers.push("runtime-builtin-attestation", "runtime-semantic-canary");
+      shieldLayers.push("external-runtime-builtin-attestation", "external-runtime-semantic-canary");
     }
     if (shieldConfig.antiDebug) {
       shieldLayers.push(
-        "anti-debug-hook-detection",
-        "timing-check",
-        "nan-check",
-        "guid-randomness-check",
-        "anti-env-log"
+        "external-anti-debug-hook-detection",
+        "external-clock-integrity-check"
       );
     }
     if (shieldConfig.antiTamperV2) {
       shieldLayers.push(
-        "anti-tamper-v2-env-fingerprint",
-        "anti-tamper-v2-anti-dumper",
-        "anti-tamper-v2-advanced-antihook",
-        "anti-tamper-v2-task-integrity",
-        "anti-tamper-v2-signal-bindable",
-        "anti-tamper-v2-drawing-probe"
+        "external-anti-tamper-environment-check"
       );
     }
     shieldLayers.push(
@@ -3416,7 +3283,7 @@ export function protectWords(source, options = {}) {
       shieldLayers.push("poisoned-state");
     }
     if (shieldConfig.autoKick) {
-      shieldLayers.push("auto-kick-on-tamper");
+      shieldLayers.push("auto-kick-on-tamper", "external-preflight-fail-closed");
     }
     if (shieldConfig.randomizeNames) {
       shieldLayers.push("runtime-identifier-randomization");
@@ -3444,7 +3311,7 @@ export function protectWords(source, options = {}) {
     extension: ".luau",
     protection:
       "VXC-V10-PROTECT-ENCODE-DECODE+WORD-INSN-CHAIN" +
-      (shieldConfig.enabled ? "+SHIELD-IN-VM" : "") +
+      (shieldConfig.enabled ? "+SHIELD+EXTERNAL-PREFLIGHT" : "") +
       (offlineV2 ? "+VXC-PROTECTION-V2-OFFLINE" : ""),
     authorization: onlineAuth ? { mode: "online-required", endpoint: onlineAuth.url } : { mode: "offline" },
     guardLayers: [
