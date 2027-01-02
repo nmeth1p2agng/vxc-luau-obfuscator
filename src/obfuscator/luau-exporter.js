@@ -8,6 +8,7 @@ import {
   buildShieldPayload,
   buildTrapProtectionLua,
   computeWatermarkTag,
+  getTrapProtectionNames,
   normalizeProtection,
   transformLua
 } from "./protection-layer.js";
@@ -18,14 +19,22 @@ import {
 } from "../security/stage2/offline-runtime-v2.js";
 
 /**
- * VXC-WORD-INSN-9
+ * VXC-WORD-INSN-10
  * Drop-in replacement for src/obfuscator/luau-exporter.js
+ *
+ * Flow (protect → encode → decode):
+ *   1. Optional source-level protection preamble is injected into the
+ *      user script (locks / watermark binding) before tokenization.
+ *   2. The combined source is tokenized and encoded into the word-instruction
+ *      VM program (never stored as one plaintext blob; never loadstring'd).
+ *   3. At runtime the VM decodes the payload first, then activates the
+ *      protection system inside the same vx_run session so anti-dump,
+ *      attestation and guards run against the post-decode state (not as an
+ *      outer wrapper around an already-decoded script).
  *
  * Every significant Luau word becomes its own instruction.
  * Keywords and operators are opcodes (no plaintext).
  * Identifiers, numbers, and strings are sealed per occurrence.
- * The emitted program is a VM: it never stores the original
- * script as one source blob and it never loadstring()s it.
  */
 
 const MAX_SOURCE_SIZE = 100_000;
@@ -497,6 +506,83 @@ function generateDeadCode(blockCount) {
     );
   }
   return blocks.join("\n");
+}
+
+/**
+ * Source-level protection preamble (protect → encode step).
+ * Emitted as real Luau that is tokenized with the user script so place/user
+ * locks and watermark binding execute as VM instructions after decode, not as
+ * an outer post-decode wrapper.
+ */
+function injectSourceProtectionPreamble(source, config) {
+  if (!config || !config.enabled) return source;
+  const parts = [];
+  parts.push("do");
+  parts.push('local _vxc_sp_ok, _vxc_sp_err = pcall(function()');
+
+  if (config.requireGame) {
+    parts.push('if type(game) ~= "userdata" and type(game) ~= "table" then error("vxc:game-required", 0) end');
+  }
+
+  if (config.lockPlace && config.lockPlace.length > 0) {
+    const list = config.lockPlace.join(",");
+    parts.push(`do
+local _pid = nil
+pcall(function()
+if game and game.PlaceId ~= nil then _pid = game.PlaceId end
+end)
+local _allowed = {${list}}
+local _hit = false
+if type(_pid) == "number" then
+for i = 1, #_allowed do
+if _allowed[i] == _pid then _hit = true break end
+end
+end
+if not _hit then error("vxc:place-lock", 0) end
+end`);
+  }
+
+  if (config.lockUser && config.lockUser.length > 0) {
+    const list = config.lockUser.join(",");
+    parts.push(`do
+local _uid = nil
+pcall(function()
+local _pl = game and game:GetService("Players")
+local _lp = _pl and _pl.LocalPlayer
+if _lp and _lp.UserId ~= nil then _uid = _lp.UserId end
+end)
+local _allowed = {${list}}
+local _hit = false
+if type(_uid) == "number" then
+for i = 1, #_allowed do
+if _allowed[i] == _uid then _hit = true break end
+end
+end
+if not _hit then error("vxc:user-lock", 0) end
+end`);
+  }
+
+  if (config.watermark) {
+    const tag = computeWatermarkTag(config.watermark);
+    // Bind a dead local whose value is the watermark tag hash so the encoded
+    // program carries a traceable constant without printing it.
+    parts.push(`local _vxc_wm = "${tag}"`);
+    parts.push("if type(_vxc_wm) ~= \"string\" or #_vxc_wm < 8 then error(\"vxc:wm\", 0) end");
+  }
+
+  parts.push("end)");
+  parts.push("if not _vxc_sp_ok then error(tostring(_vxc_sp_err), 0) end");
+  parts.push("end");
+
+  // If no source-level checks were configured, skip the empty do-block.
+  const hasAny =
+    config.requireGame ||
+    (config.lockPlace && config.lockPlace.length > 0) ||
+    (config.lockUser && config.lockUser.length > 0) ||
+    Boolean(config.watermark);
+  if (!hasAny) return source;
+
+  return `${parts.join("\n")}\n${source}`;
 }
 
 function tokenPayload(token) {
@@ -1441,19 +1527,27 @@ NONE=${ARG_NONE}`;
     ? `p${(program.salt % 0xfff).toString(16)}:`
     : "vxc:";
 
+  // Prologue now lives inside vx_run (after payload decode). Symbols are
+  // session-local so anti-dump / one-shot cleanup cannot leave outer refs.
   const prologueLua = protectedMode
     ? buildPrologueLua(config, errorPrefix)
     : `local _vxc_mark,_vxc_maybeFail,_vxc_forceKick,_vxc_soft
 local _vxc_guard,_vxc_dbg,_vxc_timing,_vxc_nancheck,_vxc_guidcheck,_vxc_envlog,_vxc_envscan,_vxc_lock
-local _vxc_executorcheck
-local _vxc_corrupt`;
+local _vxc_executorcheck,_vxc_anti_tamper_v2
+local _vxc_corrupt
+local _vxc_at_ref,_vxc_at_bind,_vxc_at_verify`;
 
-  const trapProtectionLua = protectedMode && config.trapProtection
+  const trapNames =
+    protectedMode && config.trapProtection
+      ? getTrapProtectionNames(program.salt)
+      : null;
+  const trapProtectionLua = trapNames
     ? buildTrapProtectionLua(program.salt)
     : "";
   const completePrologueLua = trapProtectionLua
     ? `${prologueLua}\n${trapProtectionLua}`
     : prologueLua;
+  const trapCheckIdent = trapNames ? trapNames.check : null;
 
   const authGateLua = onlineAuth ? "vxc_online_authorize()" : "";
   const v2RuntimeLua = offlineV2 ? buildOfflineV2RuntimeLua() : "";
@@ -1504,14 +1598,18 @@ local function _payload()
 if type(W)~="table" or type(C)~="table" then B("module:payload") end
 return true
 end
-local function _runtime()
-if W~=_mem_ref_W or C~=_mem_ref_C or R~=_mem_ref_R or D~=_mem_ref_D or M~=_mem_ref_M then
-B("module:runtime-ref")
-end
-if #W~=_mem_w_n or #C~=_mem_c_n then B("module:runtime-size") end
+local function _instructions()
+if type(W)~="table" or type(R)~="table" or #W~=#R then B("module:instructions") end
 return true
 end
-return _opcodes() and _payload() and _runtime()
+local function _runtime()
+if W~=_mem_ref_W or C~=_mem_ref_C or R~=_mem_ref_R or D~=_mem_ref_D or M~=_mem_ref_M then
+B("module:runtime")
+end
+if #W~=_mem_w_n or #C~=_mem_c_n then B("module:runtime") end
+return true
+end
+return _opcodes() and _payload() and _instructions() and _runtime()
 end`
     : "";
 
@@ -1539,7 +1637,11 @@ end`
     }
   }
   if (protectedMode && config.trapProtection) {
-    guardCalls.push('if _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end');
+    guardCalls.push(
+      trapCheckIdent
+        ? `if ${trapCheckIdent} and not ${trapCheckIdent}() then if _vxc_mark then _vxc_mark(91) end error("VXC trap integrity validation failed",0) end`
+        : 'if false then error("VXC trap integrity validation failed",0) end'
+    );
   }
   const runGuardLua = guardCalls.join("\n");
 
@@ -1568,8 +1670,10 @@ end`
   if (protectedMode && config.autoKick) {
     recheckParts.push("if _vxc_maybeFail then _vxc_maybeFail() end");
   }
-  if (protectedMode && config.trapProtection) {
-    recheckParts.push('if vcount%((SK%31)+43)==0 and _vxc_trap_check and not _vxc_trap_check() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end');
+  if (protectedMode && config.trapProtection && trapCheckIdent) {
+    recheckParts.push(
+      `if vcount%((SK%31)+43)==0 and ${trapCheckIdent} and not ${trapCheckIdent}() then if _vxc_mark then _vxc_mark(92) end error("VXC trap integrity validation failed",0) end`
+    );
   }
   const recheckLua = recheckParts.join("\n");
 
@@ -1654,8 +1758,11 @@ end
 `
     : "";
 
-  const template = `-- VXC-V10-DUAL-LAYER-ONLINE | VXC-WORD-INSN-10
-@@PROLOGUE@@
+  // Outer surface is intentionally thin: env capture + optional online auth
+  // only. Protection system (prologue, trap, anti-dump cleanup coordination)
+  // activates inside vx_run *after* the payload is decoded so the guards
+  // observe post-decode VM state (protect → encode → decode flow).
+  const template = `-- VXC-V10-PROTECT-ENCODE-DECODE | VXC-WORD-INSN-10
 @@AUTHBLOCK@@
 local E
 do
@@ -1724,6 +1831,38 @@ for i=#_flow_stack,1,-1 do _flow_stack[i]=nil end
 _flow_serial=0
 _flow_stamp=0
 end
+local function u32(n)
+return n%4294967296
+end
+-- Compact keyed 32-bit ARX-style mixer. This is an integrity checksum,
+-- not a cryptographic substitute for a server-held MAC key.
+local function keyedSeed(key,salt)
+return u32(key*65599+salt*257+0x2f1b)
+end
+local function keyedStep(chain,key,pop,arg,index)
+local x=u32(chain+key*65599+index*257+pop*131+arg*17)
+x=u32(x*65599+key+pop*97+11)
+x=u32(x*257+arg+index*17+29)
+return x
+end
+local function bxor(a,b)
+local r,bit=0,1
+for _=1,8 do
+local aa,bb=a%2,b%2
+if aa~=bb then r=r+bit end
+a=(a-aa)/2
+b=(b-bb)/2
+bit=bit*2
+end
+return r
+end
+-- 1) Decode payload first (anti-dump cleanup runs at end of unpack when enabled).
+@@PAYLOAD@@
+@@MEMREFS@@
+K=(Z*7+0x2f1b)%4294967296
+-- 2) Activate protection system inside the decode session so guards bind to
+-- post-decode tables / state (compatible with one-shot payload cleanup).
+@@PROLOGUE@@
 local function _corrupt()
 -- Silent full-state corruption (no descriptive error, no oracle).
 if type(W)=="table" then
@@ -1747,7 +1886,7 @@ CH=(CH+SK*7)%4294967296
 MH=(MH+SK*11)%4294967296
 end
 _vxc_corrupt=_corrupt
-if _vxc_at_bind then _vxc_at_bind() end
+if type(_vxc_at_bind)=="function" then _vxc_at_bind() end
 -- Parser errors must always stop parsing. Soft-fail is only valid after a
 -- complete AST exists; otherwise parse_atom/parse_stat can return nil and
 -- later code crashes while indexing node.k.
@@ -1761,20 +1900,6 @@ if _vxc_maybeFail then _vxc_maybeFail() end
 return
 end
 error("@@EPREFIX@@"..tostring(m),0)
-end
-local function u32(n)
-return n%4294967296
-end
--- Compact keyed 32-bit ARX-style mixer. This is an integrity checksum,
--- not a cryptographic substitute for a server-held MAC key.
-local function keyedSeed(key,salt)
-return u32(key*65599+salt*257+0x2f1b)
-end
-local function keyedStep(chain,key,pop,arg,index)
-local x=u32(chain+key*65599+index*257+pop*131+arg*17)
-x=u32(x*65599+key+pop*97+11)
-x=u32(x*257+arg+index*17+29)
-return x
 end
 -- Runtime state seal: covers the VM cursor and execution-chain state. It is
 -- committed only at legitimate parser transitions (never while a startup
@@ -1796,20 +1921,6 @@ return false
 end
 return true
 end
-local function bxor(a,b)
-local r,bit=0,1
-for _=1,8 do
-local aa,bb=a%2,b%2
-if aa~=bb then r=r+bit end
-a=(a-aa)/2
-b=(b-bb)/2
-bit=bit*2
-end
-return r
-end
-@@PAYLOAD@@
-@@MEMREFS@@
-K=(Z*7+0x2f1b)%4294967296
 -- No plaintext cache: each decode is ephemeral (P2: remove string table dump surface).
 -- Every payload word's operand points at a "recipe" cell, never directly at a
 -- literal: [n:u8][idx1:u16 LE]...[idxN:u16 LE], naming (shuffled, 1-based)
@@ -3077,9 +3188,17 @@ export function protectWords(source, options = {}) {
     throw new TypeError("VXC Protection V2 is offline and cannot use onlineAuth.");
   }
 
+  // protect → encode: inject source-level protection preamble *before*
+  // tokenization so locks / watermark binding become part of the VM program
+  // (they are decoded and executed by the word-instruction VM, not as an
+  // outer wrapper applied after decode).
+  let protectedSource = source;
+  if (shieldConfig.enabled) {
+    protectedSource = injectSourceProtectionPreamble(source, shieldConfig);
+  }
   const compileSource = shieldConfig.enabled && shieldConfig.deadCode
-    ? `${generateDeadCode(2 + randomInt(0, 4))}\n${source}`
-    : source;
+    ? `${generateDeadCode(2 + randomInt(0, 4))}\n${protectedSource}`
+    : protectedSource;
   const tokens = tokenize(compileSource);
   const significant = tokens.filter((token) => token.type !== "eof");
   if (significant.length > MAX_TOKENS) {
@@ -3131,6 +3250,23 @@ export function protectWords(source, options = {}) {
 
   const shieldLayers = [];
   if (shieldConfig.enabled) {
+    // New flow marker: protection participates in the decode VM session.
+    shieldLayers.push("protect-encode-decode-flow", "protection-inside-vx-run");
+    shieldLayers.push(
+      "modular-payload-validation",
+      "modular-instruction-validation",
+      "modular-opcode-validation",
+      "modular-runtime-validation",
+      "modular-entry-and-periodic-coordination"
+    );
+    if (
+      shieldConfig.requireGame ||
+      (shieldConfig.lockPlace && shieldConfig.lockPlace.length > 0) ||
+      (shieldConfig.lockUser && shieldConfig.lockUser.length > 0) ||
+      shieldConfig.watermark
+    ) {
+      shieldLayers.push("source-level-protection-preamble-in-vm");
+    }
     if (shieldConfig.encryptTables) {
       shieldLayers.push("encrypted-payload-blob", "per-build-build-key");
     }
@@ -3145,6 +3281,9 @@ export function protectWords(source, options = {}) {
     }
     if (shieldConfig.trapProtection) {
       shieldLayers.push("vxc-trap-static-canary", "vxc-trap-function-reference", "vxc-trap-periodic-integrity");
+    }
+    if (shieldConfig.executorCheck) {
+      shieldLayers.push("executor-runtime-compatibility-check");
     }
     if (shieldConfig.antiHook) {
       shieldLayers.push("runtime-builtin-attestation", "runtime-semantic-canary");
@@ -3204,8 +3343,8 @@ export function protectWords(source, options = {}) {
     version: "10.0.0",
     extension: ".luau",
     protection:
-      "VXC-V10-DUAL-LAYER-ONLINE+WORD-INSN-CHAIN" +
-      (shieldConfig.enabled ? "+SHIELD" : "") +
+      "VXC-V10-PROTECT-ENCODE-DECODE+WORD-INSN-CHAIN" +
+      (shieldConfig.enabled ? "+SHIELD-IN-VM" : "") +
       (offlineV2 ? "+VXC-PROTECTION-V2-OFFLINE" : ""),
     authorization: onlineAuth ? { mode: "online-required", endpoint: onlineAuth.url } : { mode: "offline" },
     guardLayers: [
@@ -3245,6 +3384,8 @@ export function protectWords(source, options = {}) {
       antiDump: Boolean(shieldConfig.enabled && shieldConfig.antiDump),
       antiDecompile: Boolean(shieldConfig.enabled && shieldConfig.antiDecompile),
       trapProtection: Boolean(shieldConfig.enabled && shieldConfig.trapProtection),
+      executorCheck: Boolean(shieldConfig.enabled && shieldConfig.executorCheck),
+      modularProtection: Boolean(shieldConfig.enabled),
       runtimeAttestation: Boolean(shieldConfig.enabled && shieldConfig.antiHook),
       antiDebug: Boolean(shieldConfig.enabled && shieldConfig.antiDebug),
       antiTamperV2: Boolean(shieldConfig.enabled && shieldConfig.antiTamperV2),
