@@ -39,7 +39,6 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: false,
-    decoyOnEnvLog: false,
     antiTamperV2: false,
     randomizeNames: false,
     concealProtection: true,
@@ -56,7 +55,6 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: true,
-    decoyOnEnvLog: false,
     antiTamperV2: true,
     randomizeNames: true,
     concealProtection: true,
@@ -73,7 +71,6 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: true,
-    decoyOnEnvLog: false,
     antiTamperV2: true,
     randomizeNames: true,
     concealProtection: true,
@@ -187,7 +184,6 @@ export function normalizeProtection(input) {
     executorCheck: pick("executorCheck"),
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
-    decoyOnEnvLog: pick("decoyOnEnvLog"),
     antiTamperV2: pick("antiTamperV2"),
     randomizeNames: pick("randomizeNames"),
     concealProtection: pick("concealProtection"),
@@ -781,19 +777,19 @@ _vxc_guidcheck=_guidcheck`);
 
     // --- Anti env-log / spy / remote logger ---
     parts.push(`local function _envlog()
--- A reliable generic logger detector is not available across Roblox clients.
--- Use an explicit signal supplied by a trusted test/integration harness.
--- Merely finding LogService is normal and is never treated as a detection.
-local detected=false
+-- print/warn and LogService availability vary by executor. Their absence is
+-- not evidence of tampering and must not stop user code or GUI initialization.
+-- LogService sink (best-effort; absence is fine)
 pcall(function()
-local env=nil
-if type(getgenv)=="function" then env=getgenv() end
-if type(env)~="table" and type(getfenv)=="function" then env=getfenv(0) end
-if type(env)=="table" and rawget(env,"__VXC_ENVLOG_DETECTED")==true then
- detected=true
-end
+local g=game
+if g==nil then return end
+local ok,ls=pcall(function() return g:GetService("LogService") end)
+if not ok or ls==nil then return end
+-- if MessageOut has abnormal connection count from external spies, hard to count
+-- reliably; instead ensure tostring(LogService) still looks native-ish
+local ts=tostring(ls)
+if type(ts)~="string" then _fail(84) end
 end)
-return detected
 end
 _vxc_envlog=_envlog`);
 
