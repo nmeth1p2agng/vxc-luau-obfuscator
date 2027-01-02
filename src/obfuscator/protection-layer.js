@@ -28,7 +28,7 @@ import { buildAntiTamperV2Lua, ANTI_TAMPER_V2_VERSION } from "./anti-tamper-v2.j
  *      the public Roblox Anti-Tamper collections
  */
 
-export const SHIELD_VERSION = "1.9.0";
+export const SHIELD_VERSION = "1.7.0";
 
 const PRESETS = Object.freeze({
   light: Object.freeze({
@@ -39,6 +39,7 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: false,
+    decoyOnEnvLog: false,
     antiTamperV2: false,
     randomizeNames: false,
     concealProtection: true,
@@ -55,6 +56,7 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: true,
+    decoyOnEnvLog: false,
     antiTamperV2: true,
     randomizeNames: true,
     concealProtection: true,
@@ -71,6 +73,7 @@ const PRESETS = Object.freeze({
     executorCheck: true,
     antiHook: true,
     antiDebug: true,
+    decoyOnEnvLog: false,
     antiTamperV2: true,
     randomizeNames: true,
     concealProtection: true,
@@ -184,6 +187,7 @@ export function normalizeProtection(input) {
     executorCheck: pick("executorCheck"),
     antiHook: pick("antiHook"),
     antiDebug: pick("antiDebug"),
+    decoyOnEnvLog: pick("decoyOnEnvLog"),
     antiTamperV2: pick("antiTamperV2"),
     randomizeNames: pick("randomizeNames"),
     concealProtection: pick("concealProtection"),
@@ -256,9 +260,6 @@ function packProgram(program, tag) {
   u32(program.header);
   u32(program.opcodeCheck);
   u32(program.chainCheck);
-  u32((program.chainCheck2 >>> 0) || 0);
-  u32(program.fingerprint >>> 0);
-  u32((program.payloadTag >>> 0) || 0);
 
   u32(program.words.length);
   for (const word of program.words) {
@@ -404,9 +405,6 @@ Z=_rb(4)
 H=_rb(4)
 MH=_rb(4)
 CH=_rb(4)
-CH2=_rb(4)
-PF=_rb(4)
-PT=_rb(4)
 local _nw=_rb(4)
 W={}
 R={}
@@ -783,19 +781,19 @@ _vxc_guidcheck=_guidcheck`);
 
     // --- Anti env-log / spy / remote logger ---
     parts.push(`local function _envlog()
--- print/warn and LogService availability vary by executor. Their absence is
--- not evidence of tampering and must not stop user code or GUI initialization.
--- LogService sink (best-effort; absence is fine)
+-- A reliable generic logger detector is not available across Roblox clients.
+-- Use an explicit signal supplied by a trusted test/integration harness.
+-- Merely finding LogService is normal and is never treated as a detection.
+local detected=false
 pcall(function()
-local g=game
-if g==nil then return end
-local ok,ls=pcall(function() return g:GetService("LogService") end)
-if not ok or ls==nil then return end
--- if MessageOut has abnormal connection count from external spies, hard to count
--- reliably; instead ensure tostring(LogService) still looks native-ish
-local ts=tostring(ls)
-if type(ts)~="string" then _fail(84) end
+local env=nil
+if type(getgenv)=="function" then env=getgenv() end
+if type(env)~="table" and type(getfenv)=="function" then env=getfenv(0) end
+if type(env)=="table" and rawget(env,"__VXC_ENVLOG_DETECTED")==true then
+ detected=true
+end
 end)
+return detected
 end
 _vxc_envlog=_envlog`);
 
@@ -1028,9 +1026,6 @@ export function parseShieldPayload(buffer) {
   const header = u32();
   const opcodeCheck = u32();
   const chainCheck = u32();
-  const chainCheck2 = u32();
-  const fingerprint = u32();
-  const payloadTag = u32();
 
   const wordCount = u32();
   const words = [];
@@ -1059,11 +1054,6 @@ export function parseShieldPayload(buffer) {
   const cellChecks = [];
   for (let i = 0; i < cellCount; i++) cellChecks.push(u32());
 
-  const blockSize = u8();
-  const blockCount = u32();
-  const blockChecks = [];
-  for (let i = 0; i < blockCount; i++) blockChecks.push(u32());
-
   const mapCount = u8();
   const map = {};
   for (let i = 0; i < mapCount; i++) {
@@ -1081,17 +1071,12 @@ export function parseShieldPayload(buffer) {
     header,
     opcodeCheck,
     chainCheck,
-    chainCheck2,
-    fingerprint,
-    payloadTag,
     wordCount,
     words,
     wordChecks,
     cellCount,
     cells,
     cellChecks,
-    blockSize,
-    blockChecks,
     map,
     tag,
     bytesConsumed: p,
