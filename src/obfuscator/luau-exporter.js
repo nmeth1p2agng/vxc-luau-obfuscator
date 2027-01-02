@@ -2282,9 +2282,7 @@ end
 local function heartbeat()
 if not _armed then return end
 local n=#W
-local x=(Z+n*3)%32768
-x=(x*33+7)%32768
-if x~=H then B("hb:header") end
+if _mac15(0,n,0,Z)~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 _vxc_vm_dispatch(_vxc_vm_program[1])
 _vxc_vm_dispatch(_vxc_vm_program[2])
@@ -2340,9 +2338,8 @@ local t=(w-mac)/32768
 local a=t%262144
 local pop=(t-a)/262144
 local idx=pc-1
-local x=(Z+idx*131+pop*17+a*3)%32768
-x=(x*33+7)%32768
-if x~=mac then B("mac") end
+-- Must use the same multi-round MAC as macOf/_mac15 at pack time.
+if mac~=_mac15(pop,a,idx,Z) then B("mac") end
 local s=M[pop]
 if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
