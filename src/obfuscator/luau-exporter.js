@@ -1091,10 +1091,25 @@ function u32(n) {
   return ((n % m) + m) % m;
 }
 
+// ---------------------------------------------------------------------------
+// Integrity primitives (VXC-INTEGRITY-10.2)
+// Client-side seals are tamper-evident, not secret signatures. Strengthening
+// focuses on avalanche, cross-layer binding, and making single-lane patches
+// insufficient: word MAC, secondary seal, chain, cell, block, map, and a
+// global program fingerprint must all stay consistent.
+// ---------------------------------------------------------------------------
+
+// All integrity mixes use only u32 arithmetic (+, *, %) so the Luau runtime
+// can mirror them exactly without bit32 / XOR.
+
+/** 15-bit primary MAC packed into each instruction word (format-compatible). */
 function macOf(pop, arg, index, salt) {
-  let x = (salt + index * 131 + pop * 17 + arg * 3) % 32768;
-  x = (x * 33 + 7) % 32768;
-  return x;
+  let x = u32(salt + index * 131 + pop * 17 + arg * 3);
+  x = u32(x * 33 + 7);
+  x = u32(x * 65599 + salt * 257 + index * 19 + 0x2f1b);
+  x = u32(x * 33 + pop * 131 + arg * 17 + 101);
+  x = u32(x * 257 + index * 71 + salt * 13 + 29);
+  return x % 32768;
 }
 
 function packWord(pop, arg, index, salt) {
@@ -1102,20 +1117,23 @@ function packWord(pop, arg, index, salt) {
   return pop * 8589934592 + arg * 32768 + mac;
 }
 
-// Independent secondary integrity lanes. These are tamper-evident checks,
-// not signatures: all client-side verification material is necessarily visible.
+// Independent secondary integrity lanes (full 32-bit).
 function wordSeal(pop, arg, index, salt) {
-  let x = (salt + index * 65599 + pop * 257 + arg * 17) % 4294967296;
-  x = (x * 33 + 17) % 4294967296;
-  x = (x * 33 + index + 29) % 4294967296;
+  let x = u32(salt + index * 65599 + pop * 257 + arg * 17 + 0x51ed);
+  x = u32(x * 33 + 17);
+  x = u32(x * 65599 + salt * 131 + index * 29 + 0x27d4eb2d);
+  x = u32(x * 33 + pop * 97 + arg * 11 + index + 29);
+  x = u32(x * 257 + salt * 19 + 0x2f1b);
   return x;
 }
 
 function cellSeal(bytes, index, salt) {
-  let x = (salt + index * 97 + 0x51ed) % 4294967296;
+  let x = u32(salt + index * 97 + 0x51ed);
   for (let j = 0; j < bytes.length; j++) {
-    x = (x * 33 + bytes[j] + (j + 1) * 17) % 4294967296;
+    x = u32(x * 33 + bytes[j] + (j + 1) * 17);
+    x = u32(x * 257 + index * 13 + j * 31 + 11);
   }
+  x = u32(x * 65599 + salt * 19 + index * 7 + 0x2f1b);
   return x;
 }
 
@@ -1125,20 +1143,24 @@ function cellSeal(bytes, index, salt) {
 // cells fall in which block, so even a change that happened to preserve
 // every individual cellSeal would still move the block boundaries.
 function blockSeal(cellChecks, blockIndex, blockSize, salt) {
-  let x = (salt + blockIndex * 193 + 0x71a92) % 4294967296;
+  let x = u32(salt + blockIndex * 193 + 0x71a92);
   const first = (blockIndex - 1) * blockSize;
   const last = Math.min(first + blockSize, cellChecks.length);
   for (let i = first; i < last; i++) {
-    x = (x * 33 + cellChecks[i] * 17 + (i + 1) * 31) % 4294967296;
+    x = u32(x * 33 + cellChecks[i] * 17 + (i + 1) * 31);
+    x = u32(x * 257 + blockIndex * 13 + i * 19 + 11);
   }
+  x = u32(x * 65599 + salt * 29 + blockIndex * 7 + 0x2f1b);
   return x;
 }
 
 function mapSeal(map) {
-  let x = 0;
+  let x = u32(0x9e3779b9);
   for (const key of Object.keys(map).map(Number).sort((a, b) => a - b)) {
-    x = (x + (key * 31 + map[key] * 17)) % 4294967296;
+    x = u32(x * 33 + key * 31 + map[key] * 17);
+    x = u32(x * 257 + key * 13 + map[key] * 19 + 11);
   }
+  x = u32(x * 65599 + 0x2f1b);
   return x;
 }
 
@@ -1149,14 +1171,31 @@ function mapSeal(map) {
 // changes the running value for every instruction after it, so the whole
 // chain has to be rebuilt by hand instead of just one word's checks.
 function chainSeed(salt) {
-  return (salt * 7 + 0x2f1b) % 4294967296;
+  return u32(salt * 7 + 0x2f1b + 0x9e3779b1);
 }
 
 function chainStep(chain, pop, arg, index, salt) {
-  let x = (chain + salt + index * 193 + pop * 131 + arg * 71 + 11) % 4294967296;
-  x = (x * 33 + 101) % 4294967296;
-  x = (x * 33 + pop + 7) % 4294967296;
-  x = (x * 33 + arg + 13) % 4294967296;
+  let x = u32(chain + salt + index * 193 + pop * 131 + arg * 71 + 11);
+  x = u32(x * 33 + 101);
+  x = u32(x * 65599 + salt * 257 + pop * 17 + 0x2f1b);
+  x = u32(x * 33 + pop + 7);
+  x = u32(x * 33 + arg + 13);
+  x = u32(x * 257 + index * 19 + 29);
+  return x;
+}
+
+/**
+ * Cross-layer program fingerprint: binds salt, header, map seal, build-time
+ * chain, and table sizes so a patch that only fixes one lane still fails.
+ */
+function programFingerprint({ salt, header, opcodeCheck, chainCheck, wordCount, cellCount }) {
+  let x = u32(0xa511e9b3);
+  x = u32(x * 33 + salt);
+  x = u32(x * 65599 + header + 0x2f1b);
+  x = u32(x * 33 + opcodeCheck + 17);
+  x = u32(x * 257 + chainCheck + 29);
+  x = u32(x * 33 + wordCount * 131 + cellCount * 17 + 0x51ed);
+  x = u32(x * 65599 + salt * 19 + 11);
   return x;
 }
 
@@ -1372,11 +1411,20 @@ function buildProgram(tokens, seed) {
   const blockChecks = Array.from({ length: blockCount }, (_, i) =>
     blockSeal(cellChecks, i + 1, BLOCK_SIZE, salt)
   );
+  const fingerprint = programFingerprint({
+    salt,
+    header,
+    opcodeCheck,
+    chainCheck,
+    wordCount: packed.length,
+    cellCount: cells.length
+  });
 
   return {
     salt, header, cells, words: packed, map,
     wordChecks, cellChecks, opcodeCheck, chainCheck,
-    blockChecks, blockSize: BLOCK_SIZE
+    blockChecks, blockSize: BLOCK_SIZE,
+    fingerprint
   };
 }
 
@@ -1518,6 +1566,7 @@ ${blockChecks}
 QB=${program.blockSize}
 MH=${program.opcodeCheck}
 CH=${program.chainCheck}
+PF=${program.fingerprint}
 NONE=${ARG_NONE}`;
   }
 
@@ -1624,10 +1673,6 @@ end`
     } else if (config.antiTamperV2) {
       // AT-V2 alone when antiDebug is off
       guardCalls.push("if _vxc_anti_tamper_v2 then pcall(_vxc_anti_tamper_v2) end");
-    }
-    if (config.decoyOnEnvLog) {
-      // Explicit, opt-in test signal only; do not infer logging from LogService.
-      guardCalls.push('if _vxc_envlog and _vxc_envlog() then print("ok you got the source SKID") return end');
     }
     if (
       config.requireGame ||
@@ -1806,7 +1851,7 @@ local function vx_run(...)
 @@AUTHGATE@@
 @@V2BLOCK@@
 local _vxc_v2_failed=false
-local Z,H,C,W,M,R,D,T,MH,CH,NONE,Q,QB
+local Z,H,C,W,M,R,D,T,MH,CH,PF,NONE,Q,QB
 local pc=1
 local K=0
 local SK=0
@@ -1824,7 +1869,7 @@ if type(D)=="table" then for i=1,#D do D[i]=0 end end
 if type(Q)=="table" then for i=1,#Q do Q[i]=0 end end
 if type(T)=="table" then for k in pairs(T) do T[k]=nil end end
 if type(M)=="table" then for k in pairs(M) do M[k]=nil end end
-Z,H,MH,CH,SK=0,0,0,0,0
+Z,H,MH,CH,PF,SK=0,0,0,0,0,0
 K=0
 pc=1
 _armed=false
@@ -1841,12 +1886,16 @@ end
 -- Compact keyed 32-bit ARX-style mixer. This is an integrity checksum,
 -- not a cryptographic substitute for a server-held MAC key.
 local function keyedSeed(key,salt)
-return u32(key*65599+salt*257+0x2f1b)
+local x=u32(key*65599+salt*257+0x2f1b)
+x=u32(x*33+key*17+salt*13+101)
+x=u32(x*257+0x9e3779b1)
+return x
 end
 local function keyedStep(chain,key,pop,arg,index)
 local x=u32(chain+key*65599+index*257+pop*131+arg*17)
 x=u32(x*65599+key+pop*97+11)
-x=u32(x*257+arg+index*17+29)
+x=u32(x*33+arg+index*17+29)
+x=u32(x*257+key*19+0x2f1b)
 return x
 end
 local function bxor(a,b)
@@ -1977,10 +2026,61 @@ T[fidx[k]]=true
 end
 return decoded
 end
--- VXC MULTI-LAYER INTEGRITY RUNTIME 10.1
--- Independent instruction, payload, and opcode-map validation lanes.
--- IMPORTANT: never decrypt cells here (no G()). Raw digest only — otherwise
--- check() becomes a free plaintext dump oracle for every sealed string.
+-- VXC MULTI-LAYER INTEGRITY RUNTIME 10.2
+-- Independent instruction, payload, opcode-map, block, and cross-layer
+-- fingerprint validation. IMPORTANT: never decrypt cells here (no G()).
+-- Raw digest only — otherwise check() becomes a free plaintext dump oracle.
+-- All mixes are pure u32 arithmetic and MUST match the exporter.
+local function _mac15(pop,arg,index,salt)
+local x=u32(salt+index*131+pop*17+arg*3)
+x=u32(x*33+7)
+x=u32(x*65599+salt*257+index*19+0x2f1b)
+x=u32(x*33+pop*131+arg*17+101)
+x=u32(x*257+index*71+salt*13+29)
+return x%32768
+end
+local function _wordSeal32(pop,arg,index,salt)
+local x=u32(salt+index*65599+pop*257+arg*17+0x51ed)
+x=u32(x*33+17)
+x=u32(x*65599+salt*131+index*29+0x27d4eb2d)
+x=u32(x*33+pop*97+arg*11+index+29)
+x=u32(x*257+salt*19+0x2f1b)
+return x
+end
+local function _cellSeal32(raw,index,salt)
+local x=u32(salt+index*97+0x51ed)
+for j=1,#raw do
+local b=raw[j]
+x=u32(x*33+b+j*17)
+x=u32(x*257+index*13+(j-1)*31+11)
+end
+x=u32(x*65599+salt*19+index*7+0x2f1b)
+return x
+end
+local function _mapSeal32()
+local keys={}
+for k in pairs(M) do keys[#keys+1]=k end
+table.sort(keys)
+local x=u32(0x9e3779b9)
+for i=1,#keys do
+local k=keys[i]
+local v=M[k]
+x=u32(x*33+k*31+v*17)
+x=u32(x*257+k*13+v*19+11)
+end
+x=u32(x*65599+0x2f1b)
+return x
+end
+local function _programFingerprint(chainBuild)
+local x=u32(0xa511e9b3)
+x=u32(x*33+Z)
+x=u32(x*65599+H+0x2f1b)
+x=u32(x*33+MH+17)
+x=u32(x*257+chainBuild+29)
+x=u32(x*33+#W*131+#C*17+0x51ed)
+x=u32(x*65599+Z*19+11)
+return x
+end
 local function check()
 _check_n=_check_n+1
 if not _armed then
@@ -1991,20 +2091,21 @@ B("guard:session")
 return
 end
 local n=#W
-local x=(Z+n*3)%32768
-x=(x*33+7)%32768
-if x~=H then B("guard:header") end
+if type(PF)~="number" then B("guard:fingerprint-missing") end
+if _mac15(0,n,0,Z)~=H then B("guard:header") end
 if n<=0 or n>50000 then B("guard:word-count") end
 if type(C)~="table" or type(W)~="table" or type(M)~="table" or type(R)~="table" or type(D)~="table" or type(T)~="table" then B("guard:tables") end
 if #R~=n or #D~=#C then B("guard:manifest-size") end
-local mapCount,mapSeen,mapSum=0,{},0
+local mapCount,mapSeen=0,{}
 for k,v in pairs(M) do
 if type(k)~="number" or k%1~=0 or type(v)~="number" or v%1~=0 or v<1 or v>63 or mapSeen[v] then B("guard:map-entry") end
 mapSeen[v]=true
 mapCount=mapCount+1
-mapSum=(mapSum+k*31+v*17)%4294967296
 end
-if mapCount~=63 or mapSum~=MH then B("guard:map-integrity") end
+if mapCount~=63 then B("guard:map-cardinality") end
+if _mapSeal32()~=MH then B("guard:map-integrity") end
+-- Reconstruct build-time chain for cross-layer PF; session chain vs CH.
+local buildChain=u32(Z*7+0x2f1b+0x9e3779b1)
 local chain=keyedSeed(SK,Z)
 for i=1,n do
 local w=W[i]
@@ -2015,51 +2116,47 @@ local a=t%262144
 local pop=math.floor(t/262144)
 if M[pop]==nil then B("guard:opcode") end
 if a~=NONE and (a<1 or a>#C or a%1~=0) then B("guard:operand") end
-local expected=(Z+(i-1)*131+pop*17+a*3)%32768
-expected=(expected*33+7)%32768
-if mac~=expected then B("guard:word-integrity") end
-local secondary=(Z+(i-1)*65599+pop*257+a*17)%4294967296
-secondary=(secondary*33+17)%4294967296
-secondary=(secondary*33+(i-1)+29)%4294967296
--- Session-keyed seal: R was folded with SK at arm.
+if mac~=_mac15(pop,a,i-1,Z) then B("guard:word-integrity") end
+local secondary=_wordSeal32(pop,a,i-1,Z)
 secondary=u32(secondary+SK*65599+i*257)
 if R[i]~=secondary then B("guard:word-seal") end
+local bx=u32(buildChain+Z+(i-1)*193+pop*131+a*71+11)
+bx=u32(bx*33+101)
+bx=u32(bx*65599+Z*257+pop*17+0x2f1b)
+bx=u32(bx*33+pop+7)
+bx=u32(bx*33+a+13)
+buildChain=u32(bx*257+(i-1)*19+29)
 chain=keyedStep(chain,SK,pop,a,i-1)
 end
 if chain~=CH then B("guard:chain") end
--- Seal verification only (raw bytes). Do NOT call G() — that would fill cache
--- with every plaintext literal and hand a dump script the full string table.
+if _programFingerprint(buildChain)~=PF then B("guard:fingerprint") end
 for i=1,#C do
 local raw=C[i]
 if type(raw)~="table" then B("guard:cell-shape") end
 if T[i] then
 if #raw~=0 then B("guard:cell-consumed") end
 else
-local digest=(Z+i*97+0x51ed)%4294967296
 for j=1,#raw do
 local b=raw[j]
 if type(b)~="number" or b<0 or b>255 or b%1~=0 then B("guard:cell-byte") end
-digest=(digest*33+b+j*17)%4294967296
 end
+local digest=_cellSeal32(raw,i,Z)
 digest=u32(digest+SK*97+i*51)
 if D[i]~=digest then B("guard:cell-seal") end
 end
 end
--- Independent fixed-size blocks over the (session-folded) per-cell digests.
--- Catches whole-cell splice/reorder/drop even if it somehow preserved every
--- individual cell-seal, since that would still shift which cells land in
--- which block. D is session-folded at arm, so reverse that fold before
--- re-hashing each block (same reversal check() already trusts for D itself).
 if type(Q)~="table" or type(QB)~="number" or QB<1 then B("guard:block-tables") end
 if #Q~=math.ceil(#D/QB) then B("guard:block-count") end
 for block=1,#Q do
 local first=(block-1)*QB+1
 local last=math.min(first+QB-1,#D)
-local digest=(Z+block*193+0x71a92)%4294967296
+local digest=u32(Z+block*193+0x71a92)
 for i=first,last do
 local base=u32(D[i]-SK*97-i*51)
-digest=(digest*33+base*17+i*31)%4294967296
+digest=u32(digest*33+base*17+i*31)
+digest=u32(digest*257+block*13+i*19+11)
 end
+digest=u32(digest*65599+Z*29+block*7+0x2f1b)
 if Q[block]~=digest then B("guard:block-seal") end
 end
 for k in pairs(Q) do
@@ -2082,9 +2179,7 @@ end
 local function heartbeat()
 if not _armed then return end
 local n=#W
-local x=(Z+n*3)%32768
-x=(x*33+7)%32768
-if x~=H then B("hb:header") end
+if _mac15(0,n,0,Z)~=H then B("hb:header") end
 -- Keyed chain: running K must match CH after session fold applied at arm.
 _vxc_vm_dispatch(_vxc_vm_program[1])
 _vxc_vm_dispatch(_vxc_vm_program[2])
@@ -2140,9 +2235,7 @@ local t=(w-mac)/32768
 local a=t%262144
 local pop=(t-a)/262144
 local idx=pc-1
-local x=(Z+idx*131+pop*17+a*3)%32768
-x=(x*33+7)%32768
-if x~=mac then B("mac") end
+if _mac15(pop,a,idx,Z)~=mac then B("mac") end
 local s=M[pop]
 if s==nil then B("op") end
 K=keyedStep(K,SK,pop,a,idx)
@@ -3261,7 +3354,10 @@ export function protectWords(source, options = {}) {
       "modular-instruction-validation",
       "modular-opcode-validation",
       "modular-runtime-validation",
-      "modular-entry-and-periodic-coordination"
+      "modular-entry-and-periodic-coordination",
+      "integrity-v10.2-multi-round-mac",
+      "integrity-cross-layer-fingerprint",
+      "integrity-strengthened-word-cell-block-seals"
     );
     if (
       shieldConfig.requireGame ||
